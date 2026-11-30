@@ -2,12 +2,12 @@
   {
     "name": "PS5_Vulkan",
     "url": "https://github.com/mihawk-99/PS5_Vulkan.git",
-    "revision": "ace98a99460c95a8d2821a9e33935c7b71070f7f"
+    "revision": "7f492b4c6f67a4e8c8c67a4272cfeef22abea9cc"
   },
   {
     "name": "PS5_Mesa",
     "url": "https://github.com/mihawk-99/PS5_Mesa.git",
-    "revision": "1ba9874f478657ccf6da72ce55f0260164cc0bd0"
+    "revision": "75238ae4db3249803df3deeba47340f6de27962e"
   },
   {
     "name": "PS5_PayloadSDK",

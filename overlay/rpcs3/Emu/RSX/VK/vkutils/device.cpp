@@ -3,6 +3,7 @@
 #include "instance.h"
 #include "util/logs.hpp"
 #include "Emu/system_config.h"
+#include "Emu/Io/openxr/openxr_frame_share_vk.h"
 #include <vulkan/vulkan_core.h>
 #ifdef __APPLE__
 #include <vulkan/vulkan_beta.h>
@@ -24,7 +25,7 @@ namespace vk
 		supported_extensions instance_extensions(supported_extensions::instance);
 		supported_extensions device_extensions(supported_extensions::device, nullptr, dev);
 
-		VkPhysicalDeviceFeatures2KHR features2;
+		VkPhysicalDeviceFeatures2KHR features2 {};
 		features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
 		features2.pNext = nullptr;
 
@@ -36,6 +37,8 @@ namespace vk
 		VkPhysicalDeviceBorderColorSwizzleFeaturesEXT border_color_swizzle_info{};
 		VkPhysicalDeviceFaultFeaturesEXT device_fault_info{};
 		VkPhysicalDeviceMultiDrawFeaturesEXT multidraw_info{};
+		VkPhysicalDeviceProvokingVertexFeaturesEXT provoking_vertex_info{};
+		VkPhysicalDeviceShaderDrawParametersFeatures shader_draw_parameters_info{};
 
 		// Core features
 		shader_support_info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
@@ -45,6 +48,10 @@ namespace vk
 		descriptor_indexing_info.pNext = features2.pNext;
 		features2.pNext                = &descriptor_indexing_info;
 		descriptor_indexing_support    = true;
+
+		shader_draw_parameters_info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES;
+		shader_draw_parameters_info.pNext = features2.pNext;
+		features2.pNext                   = &shader_draw_parameters_info;
 
 		// Optional features
 		if (device_extensions.is_supported(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME))
@@ -89,6 +96,13 @@ namespace vk
 			features2.pNext      = &multidraw_info;
 		}
 
+		if (device_extensions.is_supported(VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME))
+		{
+			provoking_vertex_info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT;
+			provoking_vertex_info.pNext = features2.pNext;
+			features2.pNext             = &provoking_vertex_info;
+		}
+
 		vkGetPhysicalDeviceFeatures2(dev, &features2);
 
 		shader_types_support.allow_float64 = !!features2.features.shaderFloat64;
@@ -105,6 +119,8 @@ namespace vk
 		optional_features_support.barycentric_coords  = !!shader_barycentric_info.fragmentShaderBarycentric;
 		optional_features_support.framebuffer_loops   = !!fbo_loops_info.attachmentFeedbackLoopLayout;
 		optional_features_support.extended_device_fault = !!device_fault_info.deviceFault;
+		optional_features_support.provoking_vertex_last = !!provoking_vertex_info.provokingVertexLast;
+		optional_features_support.shader_draw_parameters = !!shader_draw_parameters_info.shaderDrawParameters;
 
 		features = features2.features;
 
@@ -122,6 +138,10 @@ namespace vk
 		optional_features_support.shader_stencil_export    = device_extensions.is_supported(VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME);
 		optional_features_support.conditional_rendering    = device_extensions.is_supported(VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME);
 		optional_features_support.external_memory_host     = device_extensions.is_supported(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+#ifdef HAVE_OPENXR
+		// OpenXR headset rendering can be enabled at any time, so we can't check the setting here
+		optional_features_support.external_memory_import   = device_extensions.is_supported(openxr::shared_memory_extension_name);
+#endif
 		optional_features_support.synchronization_2        = device_extensions.is_supported(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
 		optional_features_support.unrestricted_depth_range = device_extensions.is_supported(VK_EXT_DEPTH_RANGE_UNRESTRICTED_EXTENSION_NAME);
 #ifdef __APPLE__
@@ -163,7 +183,7 @@ namespace vk
 			return;
 		}
 
-		VkPhysicalDeviceProperties2KHR properties2;
+		VkPhysicalDeviceProperties2KHR properties2 {};
 		properties2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2_KHR;
 		properties2.pNext = nullptr;
 
@@ -183,9 +203,9 @@ namespace vk
 
 		supported_extensions device_extensions(supported_extensions::device, nullptr, dev);
 
-		VkPhysicalDeviceProperties2KHR properties2;
+		VkPhysicalDeviceProperties2KHR properties2 {};
 		properties2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2_KHR;
-		properties2.pNext = nullptr;
+		properties2.pNext = &props12;
 
 		VkPhysicalDeviceDescriptorIndexingPropertiesEXT descriptor_indexing_props{};
 		VkPhysicalDeviceMultiDrawPropertiesEXT multidraw_props{};
@@ -203,6 +223,8 @@ namespace vk
 
 		vkGetPhysicalDeviceProperties2(dev, &properties2);
 		props = properties2.properties;
+
+		optional_features_support.shader_denorm_preserve_f32 = !!props12.shaderDenormPreserveFloat32;
 
 		if (descriptor_indexing_support)
 		{
@@ -272,17 +294,24 @@ namespace vk
 
 	std::string physical_device::get_name() const
 	{
+#ifdef __APPLE__
+		// Both Apple drivers fail to include their names anywhere in the device name string, so we need to append the driver names here.
+		switch (get_driver_vendor())
+		{
+		case driver_vendor::KOSMICKRISP:
+			 return std::string(props.deviceName) + " (KosmicKrisp)";
+		case driver_vendor::MVK:
+			 return std::string(props.deviceName) + " (MoltenVK)";
+		default:
+			 break;
+		}
+#endif
+		// Return the raw device name otherwise.
 		return props.deviceName;
 	}
 
 	driver_vendor physical_device::get_driver_vendor() const
 	{
-#ifdef __APPLE__
-		// moltenVK currently returns DRIVER_ID_MOLTENVK (0).
-		// For now, assume the vendor is moltenVK on Apple devices.
-		return driver_vendor::MVK;
-#endif
-
 		if (!driver_properties.driverID)
 		{
 			const auto gpu_name = get_name();
@@ -333,7 +362,11 @@ namespace vk
 
 			if (gpu_name.find("Apple") != umax)
 			{
+#ifdef __APPLE__
+				return driver_vendor::KOSMICKRISP;
+#else
 				return driver_vendor::HONEYKRISP;
+#endif
 			}
 
 			if (gpu_name.find("Panfrost") != umax)
@@ -343,6 +376,15 @@ namespace vk
 			else if (gpu_name.find("Mali") != umax)
 			{ // e.g. "Mali-G610", hence "else"
 				return driver_vendor::ARM_MALI;
+			}
+
+			if (gpu_name.find("Adreno") != umax)
+			{
+#if defined(_WIN32) || defined(ANDROID)
+				return driver_vendor::QUALCOMM;
+#else
+				return driver_vendor::TURNIP;
+#endif
 			}
 
 			return driver_vendor::unknown;
@@ -372,10 +414,18 @@ namespace vk
 				return driver_vendor::V3DV;
 			case VK_DRIVER_ID_MESA_HONEYKRISP:
 				return driver_vendor::HONEYKRISP;
+			case VK_DRIVER_ID_MESA_KOSMICKRISP:
+				return driver_vendor::KOSMICKRISP;
 			case VK_DRIVER_ID_MESA_PANVK:
 				return driver_vendor::PANVK;
 			case VK_DRIVER_ID_ARM_PROPRIETARY:
 				return driver_vendor::ARM_MALI;
+			case VK_DRIVER_ID_QUALCOMM_PROPRIETARY:
+				return driver_vendor::QUALCOMM;
+			case VK_DRIVER_ID_MESA_TURNIP:
+				return driver_vendor::TURNIP;
+			case VK_DRIVER_ID_MOLTENVK:
+				return driver_vendor::MVK;
 			default:
 				// Mobile?
 				return driver_vendor::unknown;
@@ -538,6 +588,14 @@ namespace vk
 			requested_extensions.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
 		}
 
+#ifdef HAVE_OPENXR
+		if (pgpu->optional_features_support.external_memory_import)
+		{
+			// Imports the frames shared by the OpenXR handler
+			requested_extensions.push_back(openxr::shared_memory_extension_name);
+		}
+#endif
+
 		if (pgpu->optional_features_support.shader_stencil_export)
 		{
 			requested_extensions.push_back(VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME);
@@ -561,6 +619,11 @@ namespace vk
 		if (pgpu->optional_features_support.extended_device_fault)
 		{
 			requested_extensions.push_back(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
+		}
+
+		if (pgpu->optional_features_support.provoking_vertex_last)
+		{
+			requested_extensions.push_back(VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME);
 		}
 		
 #ifdef __APPLE__
@@ -611,12 +674,14 @@ namespace vk
 			enabled_features.fullDrawIndexUint32 = VK_FALSE;
 		}
 
-		if (!pgpu->features.shaderStorageImageMultisample || !pgpu->features.shaderStorageImageWriteWithoutFormat)
+		if (!pgpu->features.shaderStorageImageMultisample || !pgpu->features.shaderStorageImageWriteWithoutFormat ||
+			!pgpu->features.sampleRateShading)
 		{
-			// Disable MSAA if any of these two features are unsupported
+			// The MSAA unresolve shaders read gl_SampleID, and the graphics
+			// pipelines request sample shading when using this renderer path.
 			if (g_cfg.video.antialiasing_level != msaa_level::none)
 			{
-				rsx_log.error("Your GPU driver does not support some required MSAA features. MSAA will be disabled.");
+				rsx_log.error("Your GPU driver lacks a required storage image or sample shading feature. MSAA will be disabled.");
 				g_cfg.video.antialiasing_level.set(msaa_level::none);
 			}
 
@@ -666,12 +731,6 @@ namespace vk
 		{
 			rsx_log.error("Your GPU does not support wide lines. Graphics may not render correctly.");
 			enabled_features.wideLines = VK_FALSE;
-		}
-
-		if (!pgpu->features.sampleRateShading && enabled_features.sampleRateShading)
-		{
-			rsx_log.error("Your GPU does not support sample rate shading for multisampling. Graphics may be inaccurate when MSAA is enabled.");
-			enabled_features.sampleRateShading = VK_FALSE;
 		}
 
 		if (!pgpu->features.alphaToOne && enabled_features.alphaToOne)
@@ -774,6 +833,15 @@ namespace vk
 			device.pNext = &custom_border_color_features;
 		}
 
+		VkPhysicalDeviceShaderDrawParametersFeatures shader_draw_parameters_features{};
+		if (pgpu->optional_features_support.shader_draw_parameters)
+		{
+			shader_draw_parameters_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES;
+			shader_draw_parameters_features.shaderDrawParameters = VK_TRUE;
+			shader_draw_parameters_features.pNext = const_cast<void*>(device.pNext);
+			device.pNext = &shader_draw_parameters_features;
+		}
+
 		VkPhysicalDeviceMultiDrawFeaturesEXT multidraw_features{};
 		if (pgpu->multidraw_support)
 		{
@@ -827,6 +895,15 @@ namespace vk
 			shader_barycentric_info.pNext = const_cast<void*>(device.pNext);
 			shader_barycentric_info.fragmentShaderBarycentric = VK_TRUE;
 			device.pNext = &shader_barycentric_info;
+		}
+
+		VkPhysicalDeviceProvokingVertexFeaturesEXT provoking_vertex_info{};
+		if (pgpu->optional_features_support.provoking_vertex_last)
+		{
+			provoking_vertex_info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT;
+			provoking_vertex_info.pNext = const_cast<void*>(device.pNext);
+			provoking_vertex_info.provokingVertexLast = VK_TRUE;
+			device.pNext = &provoking_vertex_info;
 		}
 
 		if (supports_dynamic_pipeline)
@@ -965,6 +1042,22 @@ namespace vk
 	{
 		// Rebalance device local memory types
 		memory_map.device_local.rebalance();
+	}
+
+	bool render_device::device_lost() const
+	{
+		if (m_is_lost.exchange(true))
+			return false;
+
+		if (m_error_handler)
+			m_error_handler();
+
+		return true;
+	}
+
+	bool render_device::get_debug_utils_support() const
+	{
+		return g_cfg.video.renderdoc_compatiblity && pgpu->optional_features_support.debug_utils;
 	}
 
 	void render_device::dump_debug_info(

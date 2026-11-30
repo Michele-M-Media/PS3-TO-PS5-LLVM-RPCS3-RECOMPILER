@@ -28,6 +28,15 @@ namespace recompiler_shader_warmup
 	constexpr std::uint64_t magic = 0x31574d4952534141ULL;
 	static_assert(sizeof(file_header) == 56);
 
+	// v1 predates the ROP-remap option inserted at bit 7.
+	constexpr std::optional<std::uint64_t> migrate_v1_options(std::uint64_t options)
+	{
+		constexpr std::uint64_t stable = (1u << 7) - 1;
+		if (options >> 15)
+			return std::nullopt;
+		return (options & stable) | ((options & ~stable) << 1);
+	}
+
 	constexpr bool sample_count_matches(std::uint64_t renderpass, std::uint32_t samples)
 	{
 		// The Vulkan render pass encoder stores 1x, 2x, 4x or 8x in this field.

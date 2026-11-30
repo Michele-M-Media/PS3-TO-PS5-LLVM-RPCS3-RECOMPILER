@@ -29,12 +29,51 @@ inline std::string directory(std::string path)
     if (path.back() != '/') path += '/';
     return path;
 }
+inline const std::string &app_directory();
+
+inline std::string title_namespace()
+{
+    const auto marker = app_directory() + "recompiler-title.id";
+    if (auto* file = std::fopen(marker.c_str(), "rb"))
+    {
+        char raw[12];
+        const auto size = std::fread(raw, 1, sizeof(raw), file);
+        const bool error = std::ferror(file) != 0;
+        std::fclose(file);
+        std::string id(raw, size);
+        if (id.ends_with("\r\n"))
+            id.resize(id.size() - 2);
+        else if (id.ends_with('\n'))
+            id.pop_back();
+
+        bool valid = !error && id.size() == 9;
+        for (std::size_t i = 0; valid && i < id.size(); ++i)
+            valid = i < 4 ? id[i] >= 'A' && id[i] <= 'Z' : id[i] >= '0' && id[i] <= '9';
+        if (valid)
+            return id;
+        std::fputs("RECOMPILER_DATA_SCOPE: invalid title marker\n", stderr);
+        std::abort();
+    }
+    if (errno != ENOENT)
+    {
+        std::fprintf(stderr, "RECOMPILER_DATA_SCOPE: cannot read title marker (errno %d)\n", errno);
+        std::abort();
+    }
+    return {};
+}
+
 inline const std::string &data_directory()
 {
     static const std::string path = [] {
         const char *value = std::getenv("RPCS3_PS5_DATA_ROOT");
         auto root = directory(value && *value ? value : "/data/rpcs3-recompiler");
+        const auto title = title_namespace();
         ensure_directory(root);
+        if (!title.empty())
+        {
+            root += title + '/';
+            ensure_directory(root);
+        }
         return root;
     }();
     return path;

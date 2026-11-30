@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "Utilities/ppu_patch.h"
 #include "Utilities/JIT.h"
 #include "Utilities/StrUtil.h"
 #include "util/serialization.hpp"
@@ -10,6 +11,7 @@
 #include "Emu/perf_meter.hpp"
 #include "Emu/Memory/vm_reservation.h"
 #include "Emu/Memory/vm_locking.h"
+#include "Emu/Memory/vm_snapshot.h"
 #include "Emu/RSX/Core/RSXReservationLock.hpp"
 #include "Emu/VFS.h"
 #include "Emu/system_progress.hpp"
@@ -20,6 +22,7 @@
 #include "PPUAnalyser.h"
 #include "PPUModule.h"
 #include "PPUDisAsm.h"
+#include "Common.h"
 #include "SPURecompiler.h"
 #include "timers.hpp"
 #include "lv2/sys_sync.h"
@@ -29,6 +32,7 @@
 #include "lv2/sys_spu.h"
 
 #ifdef LLVM_AVAILABLE
+#include <llvm-c/Core.h>
 #ifdef _MSC_VER
 #pragma warning(push, 0)
 #else
@@ -53,8 +57,13 @@
 #include "PPUTranslator.h"
 #endif
 
+#include <atomic>
 #include <cfenv>
-#include <cctype>
+#include <condition_variable>
+#include <cstdlib>
+#include <map>
+#include <mutex>
+#include <shared_mutex>
 #include <span>
 #include <optional>
 #include <charconv>
@@ -65,6 +74,7 @@
 #include "util/simd.hpp"
 #include "util/sysinfo.hpp"
 #include "util/fnv_hash.hpp"
+#include "util/cctype.hpp"
 
 #include "Utilities/sema.h"
 
@@ -73,6 +83,11 @@
 #endif
 
 extern atomic_t<u64> g_watchdog_hold_ctr;
+
+namespace vm
+{
+	bool range_touches_executable_mapping(u32 addr, u32 size, const writer_lock&);
+}
 
 // Should be of the same type
 using spu_rdata_t = decltype(ppu_thread::rdata);
@@ -171,17 +186,25 @@ bool serialize<ppu_thread::cr_bits>(utils::serial& ar, typename ppu_thread::cr_b
 extern void ppu_initialize();
 extern void ppu_finalize(const ppu_module<lv2_obj>& info, bool force_mem_release = false);
 extern bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only = false, u64 file_size = 0);
-static void ppu_initialize2(class jit_compiler& jit, const ppu_module<lv2_obj>& module_part, const std::string& cache_path, const std::string& obj_name);
+struct ppu_private_compile_image;
+struct ppu_live_refresh;
+std::shared_ptr<const ppu_private_compile_image> ppu_analyse_private_image(const ppu_module<lv2_obj>& source, u32 entry, u32 code_end,
+	u32 lib_toc = 0, const std::vector<u32>& exports = {});
+static bool ppu_initialize_image(const ppu_module<lv2_obj>& source, bool check_only, u64 file_size, bool loader_private, const ppu_private_compile_image* analysed_image = nullptr, ppu_live_refresh* refresh = nullptr);
+static bool ppu_initialize2(class jit_compiler& jit, const ppu_module<lv2_obj>& module_part, const std::string& cache_path, const std::string& obj_name, bool recoverable);
 extern bool ppu_load_exec(const ppu_exec_object&, bool virtual_load, const std::string&, utils::serial* = nullptr);
 extern std::pair<shared_ptr<lv2_overlay>, CellError> ppu_load_overlay(const ppu_exec_object&, bool virtual_load, const std::string& path, s64 file_offset, utils::serial* = nullptr);
 extern void ppu_unload_prx(const lv2_prx&);
 extern shared_ptr<lv2_prx> ppu_load_prx(const ppu_prx_object&, bool virtual_load, const std::string&, s64 file_offset, utils::serial* = nullptr);
+extern shared_ptr<lv2_prx> ppu_load_prx(const ppu_prx_object&, bool virtual_load, const std::string&, s64 file_offset,
+	utils::serial*, std::shared_ptr<const ppu_private_compile_image>*);
 extern void ppu_execute_syscall(ppu_thread& ppu, u64 code);
 static void ppu_break(ppu_thread&, ppu_opcode_t, be_t<u32>*, ppu_intrp_func*);
 
 extern void do_cell_atomic_128_store(u32 addr, const void* to_write, bool lock_rsx = true);
 
-const auto ppu_gateway = build_function_asm<void(*)(ppu_thread*)>("ppu_gateway", [](native_asm& c, auto& args)
+template <bool leased>
+static void emit_ppu_gateway(native_asm& c, native_args& args)
 {
 	// Gateway for PPU, converts from native to GHC calling convention, also saves RSP value for escape
 	using namespace asmjit;
@@ -224,15 +247,22 @@ const auto ppu_gateway = build_function_asm<void(*)(ppu_thread*)>("ppu_gateway",
 	c.movabs(x86::r13, reinterpret_cast<u64>(&vm::g_exec_addr));
 	c.mov(x86::r13, x86::qword_ptr(x86::r13));
 	c.mov(x86::rbp, args[0]);
-	c.mov(x86::edx, x86::dword_ptr(x86::rbp, ::offset32(&ppu_thread::cia))); // Load PC
-
-	c.mov(x86::rax, x86::qword_ptr(x86::r13, x86::rdx, 1, 0)); // Load call target
-	c.movabs(x86::r12, vm::g_exec_addr_seg_offset);
-	c.add(x86::r12, x86::r13);
-	c.shr(x86::edx, 1);
-	c.mov(x86::edx, x86::word_ptr(x86::r12, x86::edx)); // Load relocation base
-	c.shl(x86::edx, 13);
-	c.mov(x86::r12d, x86::edx); // Set relocation base
+	if constexpr (leased)
+	{
+		c.mov(x86::rax, args[1]);
+		c.mov(x86::r12d, args[2].r32());
+	}
+	else
+	{
+		c.mov(x86::edx, x86::dword_ptr(x86::rbp, ::offset32(&ppu_thread::cia))); // Load PC
+		c.mov(x86::rax, x86::qword_ptr(x86::r13, x86::rdx, 1, 0)); // Load call target
+		c.movabs(x86::r12, vm::g_exec_addr_seg_offset);
+		c.add(x86::r12, x86::r13);
+		c.shr(x86::edx, 1);
+		c.mov(x86::edx, x86::word_ptr(x86::r12, x86::edx)); // Load relocation base
+		c.shl(x86::edx, 13);
+		c.mov(x86::r12d, x86::edx); // Set relocation base
+	}
 
 	c.movabs(x86::rbx, reinterpret_cast<u64>(&vm::g_base_addr));
 	c.mov(x86::rbx, x86::qword_ptr(x86::rbx));
@@ -333,26 +363,26 @@ const auto ppu_gateway = build_function_asm<void(*)(ppu_thread*)>("ppu_gateway",
 	// Load PPUThread struct base -> REG_Sp
 	const arm::GpX ppu_t_base = a64::x20;
 	c.mov(ppu_t_base, args[0]);
-	// Load PC
-	const arm::GpX pc = a64::x15;
-	const arm::GpX cia_addr_reg = a64::x11;
-	// Load offset value
-	c.mov(cia_addr_reg, Imm(static_cast<u64>(::offset32(&ppu_thread::cia))));
-	// Load cia
-	c.ldr(pc.w(), arm::Mem(ppu_t_base, cia_addr_reg));
-
-	// Multiply by 2 to index into ptr table
-	c.add(pc, pc, pc);
-
-	// Load call target
 	const arm::GpX call_target = a64::x13;
-	c.ldr(call_target, arm::Mem(a64::x19, pc));
-	// Compute REG_Hp
 	const arm::GpX reg_hp = a64::x21;
-	c.mov(reg_hp, Imm(vm::g_exec_addr_seg_offset));
-	c.add(reg_hp, reg_hp, pc, arm::Shift(arm::ShiftOp::kLSR, 2));
-	c.ldrh(reg_hp.w(), arm::Mem(a64::x19, reg_hp));
-	c.lsl(reg_hp.w(), reg_hp.w(), 13);
+	if constexpr (leased)
+	{
+		c.mov(call_target, args[1]);
+		c.mov(reg_hp.w(), args[2].w());
+	}
+	else
+	{
+		const arm::GpX pc = a64::x15;
+		const arm::GpX cia_addr_reg = a64::x11;
+		c.mov(cia_addr_reg, Imm(static_cast<u64>(::offset32(&ppu_thread::cia))));
+		c.ldr(pc.w(), arm::Mem(ppu_t_base, cia_addr_reg));
+		c.add(pc, pc, pc);
+		c.ldr(call_target, arm::Mem(a64::x19, pc));
+		c.mov(reg_hp, Imm(vm::g_exec_addr_seg_offset));
+		c.add(reg_hp, reg_hp, pc, arm::Shift(arm::ShiftOp::kLSR, 2));
+		c.ldrh(reg_hp.w(), arm::Mem(a64::x19, reg_hp));
+		c.lsl(reg_hp.w(), reg_hp.w(), 13);
+	}
 
 	// Load registers
 	c.mov(a64::x22, Imm(reinterpret_cast<u64>(&vm::g_base_addr)));
@@ -406,7 +436,17 @@ const auto ppu_gateway = build_function_asm<void(*)(ppu_thread*)>("ppu_gateway",
 	c.mov(a64::sp, a64::x15);
 	c.ret(a64::x30);
 #endif
-});
+}
+
+const auto ppu_gateway = build_function_asm<void(*)(ppu_thread*)>("ppu_gateway", emit_ppu_gateway<false>);
+
+#ifdef LLVM_AVAILABLE
+static void ppu_gateway_leased(ppu_thread* thread, u64 target, u32 seg0)
+{
+	static const auto gateway = build_function_asm<void(*)(ppu_thread*, u64, u32)>("ppu_gateway_leased", emit_ppu_gateway<true>);
+	gateway(thread, target, seg0);
+}
+#endif
 
 const extern auto ppu_escape = build_function_asm<void(*)(ppu_thread*)>("ppu_escape", [](native_asm& c, auto& args)
 {
@@ -483,6 +523,303 @@ static inline ppu_intrp_func_t ppu_read(u32 addr)
 	return read_from_ptr_unsafe<ppu_intrp_func_t>(ppu_ptr(addr));
 }
 
+static bool ppu_coherent_requested()
+{
+	// The launcher sets this before boot. Dispatcher slots are initialized once
+	// for the selected policy, so it must stay fixed for the process lifetime.
+	static const bool enabled = []()
+	{
+		const char* value = std::getenv("RPCS3_PPU_COHERENT");
+		return value && value[0] == '1' && value[1] == '\0';
+	}();
+	return enabled;
+}
+
+bool ppu_llvm_opcode_guard_enabled()
+{
+	static const bool enabled = []()
+	{
+		const char* value = std::getenv("RPCS3_PPU_LLVM_GUARD");
+		return value && value[0] == '1' && value[1] == '\0';
+	}();
+	return enabled;
+}
+
+#ifdef LLVM_AVAILABLE
+static void ppu_try_live_refresh(ppu_thread& ppu);
+
+struct ppu_guarded_dispatch_entry
+{
+	u64 target = 0;
+	u32 seg0 = 0;
+	std::shared_ptr<const void> owner;
+};
+
+struct ppu_live_recipe;
+
+class ppu_guarded_dispatch_table
+{
+	struct range
+	{
+		u32 first;
+		u64 end;
+
+		bool overlaps(u32 begin, u64 finish) const noexcept
+		{
+			return first < finish && end > begin;
+		}
+	};
+
+	struct publication
+	{
+		range code;
+		std::vector<range> dependencies;
+		std::shared_ptr<const ppu_live_recipe> recipe;
+		std::chrono::steady_clock::time_point retry_after{};
+		bool cancelled = false;
+
+		bool overlaps(u32 first, u64 end) const noexcept
+		{
+			return std::any_of(dependencies.begin(), dependencies.end(), [&](const auto& dependency)
+			{
+				return dependency.overlaps(first, end);
+			});
+		}
+	};
+
+public:
+	using batch = std::map<u32, ppu_guarded_dispatch_entry>;
+	using ticket = std::shared_ptr<publication>;
+
+	ppu_guarded_dispatch_entry acquire(u32 pc)
+	{
+		std::shared_lock lock(m_mutex);
+		const auto found = m_entries.find(pc);
+		return found == m_entries.end() ? ppu_guarded_dispatch_entry{} : found->second;
+	}
+
+	ticket prepare(u32 first, u32 size)
+	{
+		struct segment { u32 addr, size; };
+		return prepare(first, size, std::vector<segment>{});
+	}
+
+	template<typename Segments>
+	ticket prepare(u32 first, u32 size, const Segments& segments, std::shared_ptr<const ppu_live_recipe> recipe = {})
+	{
+		const auto end = u64{first} + size;
+		if (!size || (first | size) % 4 || end > 0x1'0000'0000ull)
+			return {};
+
+		auto request = std::make_shared<publication>();
+		request->code = {first, end};
+		request->recipe = std::move(recipe);
+		request->dependencies.push_back(request->code);
+		for (const auto& segment : segments)
+		{
+			if (!segment.size || (segment.addr == first && segment.size == size))
+				continue;
+			const auto segment_end = u64{segment.addr} + segment.size;
+			if (segment_end > 0x1'0000'0000ull)
+				return {};
+			request->dependencies.push_back({segment.addr, segment_end});
+		}
+		std::unique_lock lock(m_mutex);
+		std::erase_if(m_pending, [](const auto& pending) { return pending.expired(); });
+		m_pending.push_back(request);
+		return request;
+	}
+
+	bool publish(const ticket& request, batch next)
+	{
+		return publish_checked(request, std::move(next), [] { return true; });
+	}
+
+	template<typename Validate>
+	bool publish_checked(const ticket& request, batch next, Validate&& validate, bool fenced = false)
+	{
+		if (!request)
+			return false;
+
+		for (const auto& [pc, entry] : next)
+		{
+			if (pc % 4 || pc < request->code.first || pc >= request->code.end || !entry.target || !entry.owner)
+				return false;
+		}
+
+		batch retired;
+		std::unique_lock lock(m_mutex, std::defer_lock);
+		if (fenced)
+		{
+			// The caller has parked the guest. Do not wait for another publisher
+			// or allocate, and leave its generation alone if it got here first.
+			if (!lock.try_lock() || m_live.size() == m_live.capacity() ||
+				std::ranges::any_of(m_live, [&](const auto& entry)
+				{
+					return entry->overlaps(request->code.first, request->code.end);
+				}))
+				return false;
+		}
+		else
+		{
+			lock.lock();
+		}
+		// Recheck the loader's input while its publication ticket cannot change.
+		// A caller with a mutable capture must already hold its writer fence.
+		if (request->cancelled || !validate())
+			return false;
+
+		if (!fenced)
+			m_live.reserve(m_live.size() + 1);
+		detach(request->code.first, request->code.end, retired, request.get());
+		if (!next.empty())
+			m_live.push_back(request);
+		m_entries.merge(next);
+		return true;
+	}
+
+	bool invalidate(u32 entry_pc, const ppu_guarded_dispatch_entry& observed, bool require_recipe = false)
+	{
+		batch retired;
+		std::unique_lock lock(m_mutex);
+		const auto current = m_entries.find(entry_pc);
+		if (current == m_entries.end() || current->second.owner != observed.owner || current->second.target != observed.target)
+			return false;
+
+		const auto module = std::ranges::find_if(m_live, [&](const auto& item)
+		{
+			return item->code.overlaps(entry_pc, u64{entry_pc} + 4);
+		});
+		const auto rebuild = module == m_live.end() ? ticket{} : *module;
+		if (require_recipe && (!rebuild || !rebuild->recipe))
+			return false;
+		detach(entry_pc, u64{entry_pc} + 4, retired);
+		if (rebuild && rebuild->recipe)
+		{
+			rebuild->retry_after = {};
+			m_refresh.insert_or_assign(rebuild->code.first, rebuild);
+		}
+		return true;
+	}
+
+	ticket begin_refresh(u32 pc)
+	{
+		std::unique_lock lock(m_mutex);
+		const auto after = m_refresh.upper_bound(pc);
+		if (after == m_refresh.begin())
+			return {};
+		const auto& rebuild = std::prev(after)->second;
+		const auto now = std::chrono::steady_clock::now();
+		if (!rebuild->code.overlaps(pc, u64{pc} + 4) || now < rebuild->retry_after)
+			return {};
+		rebuild->retry_after = now + std::chrono::milliseconds(250);
+		m_live.reserve(m_live.size() + 1);
+		auto request = std::make_shared<publication>(*rebuild);
+		request->cancelled = false;
+		std::erase_if(m_pending, [](const auto& pending) { return pending.expired(); });
+		m_pending.push_back(request);
+		return request;
+	}
+
+	void abandon_refresh(const ticket& request)
+	{
+		std::unique_lock lock(m_mutex);
+		const auto it = m_refresh.find(request->code.first);
+		if (it != m_refresh.end() && it->second->recipe == request->recipe)
+			m_refresh.erase(it);
+	}
+
+	void retire(u32 first, u32 size)
+	{
+		if (!size)
+			return;
+
+		batch retired;
+		std::unique_lock lock(m_mutex);
+		detach(first, u64{first} + size, retired);
+	}
+
+private:
+	// Keep removed owners alive until after the caller has dropped the lock.
+	void detach(u32 first, u64 end, batch& retired, const publication* replacement = nullptr)
+	{
+		// A function can enter before the unmapped bytes and execute into them.
+		// Detach every entry of any affected generation, including those PCs.
+		std::erase_if(m_live, [&](const auto& current)
+		{
+			if (!current->overlaps(first, end))
+				return false;
+			const auto [code_first, code_end] = current->code;
+			for (auto it = m_entries.lower_bound(code_first); it != m_entries.end() && it->first < code_end;)
+				retired.insert(m_entries.extract(it++));
+			return true;
+		});
+
+		std::erase_if(m_refresh, [first, end](const auto& job) { return job.second->overlaps(first, end); });
+
+		std::erase_if(m_pending, [first, end, replacement](const auto& pending)
+		{
+			const auto request = pending.lock();
+			if (!request)
+				return true;
+
+			if (request.get() == replacement)
+			{
+				// Publication tickets are single-use, even across an unmap/remap.
+				request->cancelled = true;
+			}
+			else if (request->overlaps(first, end))
+				request->cancelled = true;
+
+			return request->cancelled;
+		});
+	}
+
+	std::shared_mutex m_mutex;
+	batch m_entries;
+	std::vector<ticket> m_live;
+	std::map<u32, ticket> m_refresh;
+	std::vector<std::weak_ptr<publication>> m_pending;
+};
+
+struct ppu_guarded_module_loader
+{
+	std::vector<std::pair<u32, ppu_guarded_dispatch_entry>> entries;
+	usz expected;
+	bool invalid = false;
+};
+
+static void ppu_collect_guarded_entry(ppu_guarded_module_loader* loading, u64 pc, u8* target, u64 seg0) noexcept
+{
+	if (loading->entries.size() >= loading->expected || pc > u32{umax} || seg0 > u32{umax} || pc % 4 || !target)
+	{
+		loading->invalid = true;
+		return;
+	}
+
+	loading->entries.emplace_back(static_cast<u32>(pc), ppu_guarded_dispatch_entry{reinterpret_cast<u64>(target), static_cast<u32>(seg0), {}});
+}
+
+struct ppu_guarded_execution
+{
+	inline static thread_local const ppu_guarded_execution* current = nullptr;
+
+	const u32 entry_pc;
+	const ppu_guarded_dispatch_entry& lease;
+	const ppu_guarded_execution* const outer;
+
+	ppu_guarded_execution(u32 pc, const ppu_guarded_dispatch_entry& entry) noexcept
+		: entry_pc(pc), lease(entry), outer(std::exchange(current, this))
+	{
+	}
+
+	~ppu_guarded_execution()
+	{
+		current = outer;
+	}
+};
+#endif
+
 // Get interpreter cache value
 static ppu_intrp_func_t ppu_cache(u32 addr)
 {
@@ -503,6 +840,13 @@ static ppu_intrp_func ppu_ret = {[](ppu_thread& ppu, ppu_opcode_t, be_t<u32>* th
 
 static void ppu_fallback(ppu_thread& ppu, ppu_opcode_t op, be_t<u32>* this_op, ppu_intrp_func* next_fn)
 {
+	if (ppu_coherent_requested())
+	{
+		// Use exactly the fetched word for both handler selection and operands.
+		// Cache only explicit hooks. Normal slots keep this decode trampoline.
+		return g_fxo->get<ppu_interpreter_rt>().decode(op.opcode)(ppu, op, this_op, next_fn);
+	}
+
 	const auto _pc = vm::get_addr(this_op);
 	const auto _fn = ppu_cache(_pc);
 	write_to_ptr_unsafe<ppu_intrp_func_t>(ppu_ptr(_pc), _fn);
@@ -520,6 +864,7 @@ void ppu_recompiler_fallback(ppu_thread& ppu)
 	}
 
 	const auto& table = g_fxo->get<ppu_interpreter_rt>();
+	const bool guarded = ppu_llvm_opcode_guard_enabled();
 
 	while (true)
 	{
@@ -529,9 +874,15 @@ void ppu_recompiler_fallback(ppu_thread& ppu)
 			break;
 		}
 
-		// Run one instruction in interpreter (TODO)
-		const u32 op = vm::read32(ppu.cia);
-		table.decode(op)(ppu, {op}, vm::_ptr<u32>(ppu.cia), &ppu_ret);
+#ifdef LLVM_AVAILABLE
+		if (const auto dispatch = g_fxo->try_get<ppu_guarded_dispatch_table>(); dispatch && dispatch->acquire(ppu.cia).target)
+			break;
+#endif
+
+		// Use the captured guest word for both selection and execution.
+		auto* const at = vm::_ptr<u32>(ppu.cia);
+		const u32 op = guarded ? atomic_storage<be_t<u32>>::load(*at) : *at;
+		table.decode(op)(ppu, {op}, at, &ppu_ret);
 
 		if (ppu.test_stopped())
 		{
@@ -545,12 +896,13 @@ void ppu_reservation_fallback(ppu_thread& ppu)
 	perf_meter<"PPUFALL2"_u64> perf0;
 
 	const auto& table = g_fxo->get<ppu_interpreter_rt>();
+	const bool guarded = ppu_llvm_opcode_guard_enabled();
 
 	while (true)
 	{
-		// Run one instruction in interpreter (TODO)
-		const u32 op = vm::read32(ppu.cia);
-		table.decode(op)(ppu, {op}, vm::_ptr<u32>(ppu.cia), &ppu_ret);
+		auto* const at = vm::_ptr<u32>(ppu.cia);
+		const u32 op = guarded ? atomic_storage<be_t<u32>>::load(*at) : *at;
+		table.decode(op)(ppu, {op}, at, &ppu_ret);
 
 		if (!ppu.raddr || !ppu.use_full_rdata)
 		{
@@ -760,6 +1112,9 @@ static void ppu_check_toc(ppu_thread& ppu, ppu_opcode_t op, be_t<u32>* this_op, 
 	}
 
 	// Fallback to the interpreter function
+	if (ppu_coherent_requested())
+		return ppu_fallback(ppu, op, this_op, next_fn);
+
 	return ppu_cache(ppu.cia)(ppu, op, this_op, next_fn);
 }
 
@@ -769,6 +1124,11 @@ extern void ppu_register_range(u32 addr, u32 size)
 	{
 		ppu_log.error("ppu_register_range(0x%x): empty range", addr);
 		return;
+	}
+
+	if (ppu_coherent_requested() && g_cfg.core.ppu_decoder != ppu_decoder_type::_static)
+	{
+		fmt::throw_exception("Coherent PPU dispatch requires Interpreter (static)");
 	}
 
 	size = utils::align(size + addr % 0x10000, 0x10000);
@@ -828,7 +1188,7 @@ extern void ppu_register_function_at(u32 addr, u32 size, ppu_intrp_func_t ptr = 
 		return;
 	}
 
-	if (g_cfg.core.ppu_decoder == ppu_decoder_type::llvm)
+	if (g_cfg.core.ppu_decoder == ppu_decoder_type::llvm || ppu_coherent_requested())
 	{
 		return;
 	}
@@ -1052,6 +1412,11 @@ struct ppu_far_jumps_t
 				Label jmp_address = c.newLabel();
 				Label this_op_address = c.newLabel();
 
+				if (g_cfg.core.ppu_decoder == ppu_decoder_type::llvm)
+				{
+					c.mov(args[0], a64::x20);
+				}
+
 				c.ldr(args[2], arm::ptr(this_op_address));
 				c.ldr(args[1], arm::ptr(jmp_address));
 				c.br(args[1]);
@@ -1068,6 +1433,19 @@ struct ppu_far_jumps_t
 		return it->second.func;
 	}
 };
+
+bool ppu_has_far_jump(u32 addr, u32 size)
+{
+	if (!g_fxo->is_init<ppu_far_jumps_t>())
+	{
+		return false;
+	}
+
+	auto& jumps = g_fxo->get<ppu_far_jumps_t>();
+	reader_lock lock(jumps.mutex);
+	const auto it = jumps.vals.lower_bound(addr);
+	return it != jumps.vals.end() && it->first - addr < size;
+}
 
 u32 ppu_get_far_jump(u32 pc)
 {
@@ -1163,16 +1541,21 @@ bool ppu_form_branch_to_code(u32 entry, u32 target, bool link, bool with_toc)
 
 bool ppu_form_branch_to_code(u32 entry, u32 target, bool link)
 {
-	return ppu_form_branch_to_code(entry, target, link, false);
+	return ppu_form_branch_to_code(entry, target, link, false, std::string{});
 }
 
 bool ppu_form_branch_to_code(u32 entry, u32 target)
 {
-	return ppu_form_branch_to_code(entry, target, false);
+	return ppu_form_branch_to_code(entry, target, false, false, std::string{});
 }
 
 void ppu_remove_hle_instructions(u32 addr, u32 size)
 {
+#ifdef LLVM_AVAILABLE
+	if (const auto dispatch = g_fxo->try_get<ppu_guarded_dispatch_table>())
+		dispatch->retire(addr, size);
+#endif
+
 	if (Emu.IsStopped() || !g_fxo->is_init<ppu_far_jumps_t>())
 	{
 		return;
@@ -1224,6 +1607,9 @@ static void ppu_break(ppu_thread& ppu, ppu_opcode_t, be_t<u32>* this_op, ppu_int
 	}
 
 	// Fallback to the interpreter function
+	if (ppu_coherent_requested())
+		return ppu_fallback(ppu, {atomic_storage<be_t<u32>>::load(*this_op)}, this_op, &ppu_ret);
+
 	return ppu_cache(ppu.cia)(ppu, {*this_op}, this_op, ppu.state ? &ppu_ret : next_fn);
 }
 
@@ -1254,12 +1640,12 @@ extern bool ppu_breakpoint(u32 addr, bool is_adding)
 	if (!func_original)
 	{
 		// If not an HLE function use regular instruction function
-		func_original = ppu_cache(addr);
+		func_original = ppu_coherent_requested() ? ppu_fallback : ppu_cache(addr);
 	}
 
 	if (is_adding)
 	{
-		if (ppu_read(addr) == ppu_fallback)
+		if (!ppu_coherent_requested() && ppu_read(addr) == ppu_fallback)
 		{
 			ppu_log.error("Unregistered instruction replaced with a breakpoint at 0x%08x", addr);
 			func_original = ppu_fallback;
@@ -1291,6 +1677,8 @@ extern bool ppu_patch(u32 addr, u32 value)
 		return false;
 	}
 
+	ensure(!cpu_thread::get_current());
+
 	vm::writer_lock rlock;
 
 	if (!vm::check_addr(addr))
@@ -1300,17 +1688,19 @@ extern bool ppu_patch(u32 addr, u32 value)
 	}
 
 	const bool is_exec = vm::check_addr(addr, vm::page_executable);
+	const bool is_llvm = g_cfg.core.ppu_decoder == ppu_decoder_type::llvm;
 
-	if (is_exec && g_cfg.core.ppu_decoder == ppu_decoder_type::llvm && !Emu.IsReady())
+	if (is_llvm && vm::range_touches_executable_mapping(addr, sizeof(u32), rlock))
 	{
-		// TODO: support recompilers
-		ppu_log.fatal("Patch failed at 0x%x: LLVM recompiler is used.", addr);
+		// Ready includes parallel preload, and a fallback slot can be inside a compiled block.
+		// The VM writer lock does not invalidate compiled code or direct native calls.
+		ppu_log.fatal("Patch failed at 0x%x: LLVM executable memory or an alias cannot be patched after loading.", addr);
 		return false;
 	}
 
 	*vm::get_super_ptr<u32>(addr) = value;
 
-	if (is_exec)
+	if (is_exec && !is_llvm && !ppu_coherent_requested())
 	{
 		if (auto old = ppu_read(addr); old != ppu_break && old != ppu_fallback)
 		{
@@ -1479,7 +1869,7 @@ void ppu_thread::dump_regs(std::string& ret, std::any& custom_data) const
 			// NTS: size of 3 and above is required
 			// If ends with a newline, only one character is required
 			else if ((sv.size() == buf_tmp.size() || (sv.size() >= (buf_tmp[sv.size()] == '\n' ? 1 : 3))) &&
-				std::all_of(sv.begin(), sv.end(), [](u8 c){ return std::isprint(c); }))
+				std::all_of(sv.begin(), sv.end(), [](u8 c){ return utils::isprint(c); }))
 			{
 				fmt::append(ret, " -> \"%s\"", sv);
 			}
@@ -1978,7 +2368,7 @@ std::vector<std::pair<u32, u32>> ppu_thread::dump_callstack_list() const
 
 			if (res.maybe_leaf && !res.non_leaf)
 			{
-				const u32 result = res.maybe_use_reg0_instead_of_lr ? static_cast<u32>(gpr0) : static_cast<u32>(_lr);
+				const u32 result = res.maybe_use_reg0_instead_of_lr && !is_invalid(static_cast<u32>(gpr0)) ? static_cast<u32>(gpr0) : static_cast<u32>(_lr);
 
 				// Same stack as far as we know
 				call_stack_list.emplace_back(result, static_cast<u32>(sp));
@@ -2035,7 +2425,367 @@ std::vector<std::pair<u32, u32>> ppu_thread::dump_callstack_list() const
 		is_first = false;
 	}
 
-	return call_stack_list;
+	// Experimental: include tail calls in callstack
+	// Debuggers are often so naive to calling optimizations 
+	// Try to have higher standards
+	std::vector<std::pair<u32, u32>> call_stack_list_expanded_with_tail_calls;
+
+	if (!call_stack_list.empty())
+	{
+		for (usz i = 0; i < call_stack_list.size(); i++)
+		{
+			const auto [func_call_before, stack_frame_addr_prev] = call_stack_list[i];
+			const auto [func_call_next, stack_frame_addr_next] = i == 0 ? std::make_pair(_cia, stack_ptr) : call_stack_list[i - 1];
+
+			ensure(func_call_before > 4);
+
+			be_t<u32> opcode;
+			if (!vm::try_access(func_call_before - 4, &opcode, sizeof(opcode), false))
+			{
+				// Fail
+				call_stack_list_expanded_with_tail_calls.emplace_back(call_stack_list[i]);
+				continue;
+			}
+
+			const ppu_opcode_t op{opcode};
+
+			const auto results = op_branch_targets(func_call_before - 4, op);
+
+			bool proceeded = false;
+			u32 func_call_before_target = umax;
+
+			for (usz res_i = 0; res_i < results.size(); res_i++)
+			{
+				const u32 route_pc = results[res_i];
+
+				if (route_pc == umax || route_pc == func_call_before)
+				{
+					continue;
+				}
+
+				if (vm::check_addr(route_pc, vm::page_executable))
+				{
+					ensure(!proceeded);
+
+					// Next PC
+					func_call_before_target = route_pc;
+					proceeded = true;
+					break;
+				}
+			}
+
+			if (!proceeded)
+			{
+				// Fail
+				call_stack_list_expanded_with_tail_calls.emplace_back(call_stack_list[i]);
+				continue;
+			}
+
+			struct context_t
+			{
+				u32 start_point;
+				bool modified_stack = false;
+				bool restored_stack = false;
+
+				bool can_be_tail_call() const
+				{
+					// Either stack was not touched or was saved and restored
+					// Either way, stack address did not change in the end
+					return modified_stack == restored_stack;
+				}
+			};
+
+			std::deque<context_t> workload{context_t{func_call_before_target}};
+
+			std::vector<be_t<u32>> inst_pos;
+
+			auto get_inst = [&](u32 pos, u32 low_bound) -> be_t<u32>&
+			{
+				static be_t<u32> s_inst_empty{};
+
+				if (pos < low_bound)
+				{
+					return s_inst_empty;
+				}
+
+				const u32 pos_dist = (pos - low_bound) / 4;
+
+				if (pos_dist >= inst_pos.size())
+				{
+					const u32 inst_bound = utils::align<u32>(pos, 256);
+
+					const usz old_size = inst_pos.size();
+					const usz new_size = pos_dist + (inst_bound - pos) / 4 + 1;
+
+					if (new_size >= 0x2000)
+					{
+						// Let's not analyse a function this far at the moment
+						// Functions using tail calls are very short
+						return s_inst_empty;
+					}
+
+					inst_pos.resize(new_size);
+
+					if (!vm::try_access(pos, &inst_pos[old_size], ::narrow<u32>((new_size - old_size) * sizeof(be_t<u32>)), false))
+					{
+						// Failure (this would be detected as failure by zeroes)
+					}
+				}
+
+				return inst_pos[pos_dist];
+			};
+
+			// Tail call CIAs
+			std::vector<u32> tail_calls_found;
+
+			// Highest target address, but must be lower than func_call_before_target
+			// Which would be the only option to be the parent function
+			u32 highest_CIA_target_of_tail_call = 0;
+
+			for (usz wi = 0; wi < workload.size(); wi++)
+			{
+				auto& [work_pc, modified_stack, restored_stack] = workload[wi];
+
+				for (u32 inst_pc = work_pc;;)
+				{
+					be_t<u32>& opcode = get_inst(inst_pc, func_call_before_target);
+
+					if (!opcode)
+					{
+						// Already passed or failure of reading
+						break;
+					}
+
+					const ppu_opcode_t op{opcode};
+
+					// Mark as passed through
+					opcode = 0;
+
+					const auto type = g_ppu_itype.decode(op.opcode);
+
+					if ((type & ppu_itype::branch) && op.lk)
+					{
+						if (!modified_stack || restored_stack)
+						{
+							// Cannot be a valid call, abort
+							highest_CIA_target_of_tail_call = 0;
+							tail_calls_found.clear();
+							break;
+						}
+
+						// We do not care about the target here
+						inst_pc += 4;
+						continue;
+					}
+
+					if (type == ppu_itype::B || type == ppu_itype::BC)
+					{
+						const u32 target = ((op.aa ? 0 : inst_pc) + (type == ppu_itype::B ? +op.bt24 : +op.bt14));
+
+						if (modified_stack == restored_stack)
+						{
+							// Can be a tail call
+
+							if (target && highest_CIA_target_of_tail_call < target && target < func_call_before_target)
+							{
+								// All the previous list is discarded as being irrelevant
+								tail_calls_found.clear();
+								highest_CIA_target_of_tail_call = target;
+							}
+
+							if (target && highest_CIA_target_of_tail_call == target)
+							{
+								tail_calls_found.emplace_back(inst_pc);
+							}
+						}
+					}
+
+					if (type == ppu_itype::STDU && op.rs == 1u && op.ra == 1u)
+					{
+						if (modified_stack)
+						{
+							highest_CIA_target_of_tail_call = 0;
+							tail_calls_found.clear();
+							break;
+						}
+
+						modified_stack = true;
+					}
+					else if (type == ppu_itype::ADDI && op.ra == 1u && op.rd == 1u)
+					{
+						if (!modified_stack || restored_stack)
+						{
+							highest_CIA_target_of_tail_call = 0;
+							tail_calls_found.clear();
+							break;
+						}
+
+						restored_stack = true;
+					}
+
+					// Even if BCLR is conditional, it still counts because LR value is ready for return
+					if (type == ppu_itype::BCLR || type == ppu_itype::BCCTR)
+					{
+						// This is more complex than that but let's treat it as function return for now
+						// Jump table is not to be supported in this short and humble function analyzer
+						break;
+					}
+
+					const auto results = op_branch_targets(inst_pc, op);
+
+					bool proceeded = false;
+
+					for (usz res_i = 0; res_i < results.size(); res_i++)
+					{
+						const u32 route_pc = results[res_i];
+
+						if (route_pc == umax)
+						{
+							continue;
+						}
+
+						if (vm::check_addr(route_pc, vm::page_executable) && get_inst(route_pc, func_call_before_target))
+						{
+							if (proceeded)
+							{
+								// Remember next route start point
+								workload.push_back(context_t{route_pc, modified_stack, restored_stack});
+							}
+							else
+							{
+								// Next PC
+								inst_pc = route_pc;
+								proceeded = true;
+							}
+						}
+					}
+
+					if (!proceeded)
+					{
+						break;
+					}
+				}
+			}
+
+			if (tail_calls_found.empty() || !highest_CIA_target_of_tail_call)
+			{
+				// Fail
+				call_stack_list_expanded_with_tail_calls.emplace_back(call_stack_list[i]);
+				continue;
+			}
+
+			if (tail_calls_found.size() >= 2)
+			{
+				// Ambiguity: it is impossible to handle
+				// There is more than one tail call that targets the function
+				call_stack_list_expanded_with_tail_calls.emplace_back(call_stack_list[i]);
+				continue;
+			}
+
+			const u32 tail_call_cia = ::at32(tail_calls_found, 0);
+
+			// Now we check if highest_CIA_target_of_tail_call is actually the function that hosts the program counter
+
+			workload.clear();
+			inst_pos.clear();
+			workload.push_back(context_t{highest_CIA_target_of_tail_call});
+
+			bool path_to_current_frame_found = false;
+
+			for (usz wi = 0; !path_to_current_frame_found && wi < workload.size(); wi++)
+			{
+				auto& [work_pc, modified_stack, restored_stack] = workload[wi];
+
+				for (u32 inst_pc = work_pc;;)
+				{
+					if (inst_pc == func_call_next)
+					{
+						// Match found!
+						path_to_current_frame_found = true;
+						break;
+					}
+
+					be_t<u32>& opcode = get_inst(inst_pc, highest_CIA_target_of_tail_call);
+
+					if (!opcode)
+					{
+						// Already passed or failure of reading
+						break;
+					}
+
+					const ppu_opcode_t op{opcode};
+
+					// Mark as passed through
+					opcode = 0;
+
+					const auto type = g_ppu_itype.decode(op.opcode);
+
+					if ((type & ppu_itype::branch) && op.lk)
+					{
+						// We do not care about the target here
+						inst_pc += 4;
+						continue;
+					}
+
+					// Even if BCLR is conditional, it still counts because LR value is ready for return
+					if (type == ppu_itype::BCLR || type == ppu_itype::BCCTR)
+					{
+						// This is more complex than that but let's treat it as function return for now
+						// Jump table is not to be supported in this short and humble function analyzer
+						break;
+					}
+
+					const auto results = op_branch_targets(inst_pc, op);
+
+					bool proceeded = false;
+
+					for (usz res_i = 0; res_i < results.size(); res_i++)
+					{
+						const u32 route_pc = results[res_i];
+
+						if (route_pc == umax)
+						{
+							continue;
+						}
+
+						if (vm::check_addr(route_pc, vm::page_executable) && get_inst(route_pc, highest_CIA_target_of_tail_call))
+						{
+							if (proceeded)
+							{
+								// Remember next route start point
+								workload.push_back(context_t{route_pc, modified_stack, restored_stack});
+							}
+							else
+							{
+								// Next PC
+								inst_pc = route_pc;
+								proceeded = true;
+							}
+						}
+					}
+
+					if (!proceeded)
+					{
+						break;
+					}
+				}
+			}
+
+			if (!path_to_current_frame_found)
+			{
+				// Fail
+				call_stack_list_expanded_with_tail_calls.emplace_back(call_stack_list[i]);
+				continue;
+			}
+
+			// Tail call found!
+			call_stack_list_expanded_with_tail_calls.emplace_back(tail_call_cia, stack_frame_addr_next); // TODO: Check stack frame, maybe it is stack_frame_addr_prev
+			call_stack_list_expanded_with_tail_calls.emplace_back(call_stack_list[i]);
+		}
+	}
+
+	ensure(call_stack_list_expanded_with_tail_calls.size() >= call_stack_list.size());
+	return call_stack_list_expanded_with_tail_calls;
 }
 
 void ppu_thread::dump_misc(std::string& ret, std::any& custom_data) const
@@ -2181,6 +2931,41 @@ void ppu_thread::cpu_task()
 		}
 		case ppu_cmd::entry_call:
 		{
+			if (const u32 caller_id = start_gate_caller.exchange(0))
+			{
+				// The caller of sys_ppu_thread_start has higher or equal priority and waits for the exchange above:
+				// let it leave the syscall and run its first instructions before this thread starts
+				// Bounded, as it may enter another syscall right away (e.g. joining this thread), and ended on suspension, which cannot be acknowledged here
+				if (const auto caller = idm::get_unlocked<named_thread<ppu_thread>>(caller_id))
+				{
+					for (const u64 wait_start = get_system_time(); !is_stopped() && cpu_flag::suspend - state && get_system_time() - wait_start < 1000;)
+					{
+						const auto caller_state = +caller->state;
+
+						// Cannot run anyway: nothing to wait for
+						if (caller_state.all_of(cpu_flag::suspend) || ::is_stopped(caller_state))
+						{
+							break;
+						}
+
+						// Left the syscall: heuristic margin, as the first instructions it runs are not observable
+						if (caller_state.none_of(cpu_flag::wait))
+						{
+							constexpr u64 caller_head_start_us = 10;
+
+							for (const u64 start = get_system_time(); !is_stopped() && cpu_flag::suspend - state && get_system_time() - start < caller_head_start_us;)
+							{
+								std::this_thread::yield();
+							}
+
+							break;
+						}
+
+						std::this_thread::yield();
+					}
+				}
+			}
+
 			cmd_pop(), fast_call(entry_func.addr, entry_func.rtoc, true);
 			break;
 		}
@@ -2301,6 +3086,7 @@ void ppu_thread::cpu_sleep()
 		ptr->compare_and_swap(this, nullptr);
 	}
 
+	hw_sleep_time = 0;
 	lv2_obj::awake(this);
 }
 
@@ -2361,6 +3147,7 @@ void ppu_thread::cpu_wait(bs_t<cpu_flag> old)
 		return;
 	}
 
+	hw_sleep_time = 0;
 	state.wait(old);
 }
 
@@ -2384,6 +3171,25 @@ void ppu_thread::exec_task()
 					break;
 			}
 
+#ifdef LLVM_AVAILABLE
+			if (const auto dispatch = g_fxo->try_get<ppu_guarded_dispatch_table>(); dispatch &&
+				uptr(ppu_read(cia)) == reinterpret_cast<uptr>(ppu_recompiler_fallback_ghc))
+			{
+				const auto lease = dispatch->acquire(cia);
+				if (lease.target)
+				{
+					// Keep the engine alive through native returns, escapes and callbacks.
+					const ppu_guarded_execution executing(cia, lease);
+					ppu_gateway_leased(this, lease.target, lease.seg0);
+					continue;
+				}
+				ppu_try_live_refresh(*this);
+				// A successful refresh installs a lease, while deferred or unsupported
+				// captures leave the original interpreter gateway available.
+				if (dispatch->acquire(cia).target)
+					continue;
+			}
+#endif
 			ppu_gateway(this);
 		}
 
@@ -2394,6 +3200,7 @@ void ppu_thread::exec_task()
 
 	const auto cache = vm::g_exec_addr;
 	const auto mem_ = vm::g_base_addr;
+	const bool coherent = ppu_coherent_requested();
 
 	while (true)
 	{
@@ -2407,7 +3214,8 @@ void ppu_thread::exec_task()
 		// Execute instruction (may be step; execute only one instruction if state)
 		const auto op = reinterpret_cast<be_t<u32>*>(mem_ + u64{cia});
 		const auto fn = reinterpret_cast<ppu_intrp_func*>(cache + u64{cia} * 2);
-		fn->fn(*this, {*op}, op, state ? &ppu_ret : fn + 1);
+		const u32 word = coherent ? atomic_storage<be_t<u32>>::load(*op) : *op;
+		fn->fn(*this, {word}, op, coherent || state ? &ppu_ret : fn + 1);
 	}
 }
 
@@ -2816,8 +3624,14 @@ cmd64 ppu_thread::cmd_wait()
 {
 	while (true)
 	{
+#ifdef __PROSPERO__
+		vm::detail::guest_snapshot_point();
+#endif
 		if (cmd64 result = cmd_queue[cmd_queue.peek()].exchange(cmd64{}))
 		{
+#ifdef __PROSPERO__
+			vm::detail::guest_snapshot_point(this);
+#endif
 			return result;
 		}
 
@@ -3017,6 +3831,202 @@ static void ppu_check(ppu_thread& ppu, u64 addr)
 	{
 		return;
 	}
+}
+
+#ifdef LLVM_AVAILABLE
+enum class ppu_leaf_operation
+{
+	add,
+	bit_or,
+	bit_xor,
+};
+
+struct ppu_leaf_effect
+{
+	ppu_leaf_operation operation;
+	u32 source;
+	u32 dest;
+	u64 immediate;
+	bool zero_source;
+};
+
+static std::optional<ppu_leaf_effect> ppu_decode_leaf(u32 opcode)
+{
+	const u32 primary = opcode >> 26;
+	const u32 rt = (opcode >> 21) & 31;
+	const u32 ra = (opcode >> 16) & 31;
+	const auto immediate = static_cast<u16>(opcode);
+
+	switch (primary)
+	{
+	case 14: // ADDI
+	case 15: // ADDIS
+		return ppu_leaf_effect{ppu_leaf_operation::add, ra, rt,
+			static_cast<u64>(static_cast<s16>(immediate)) << (primary == 15 ? 16 : 0), ra == 0};
+	case 24: // ORI
+	case 25: // ORIS
+	case 26: // XORI
+	case 27: // XORIS
+		return ppu_leaf_effect{primary < 26 ? ppu_leaf_operation::bit_or : ppu_leaf_operation::bit_xor,
+			rt, ra, u64{immediate} << ((primary & 1) ? 16 : 0), false};
+	default:
+		return std::nullopt;
+	}
+}
+
+static void ppu_emit_leaf(LLVMModuleRef module, const ppu_leaf_effect& effect)
+{
+	const auto context = LLVMGetModuleContext(module);
+	auto word = LLVMInt64TypeInContext(context);
+	const auto function = LLVMAddFunction(module, "ppu_leaf", LLVMFunctionType(word, &word, 1, false));
+	const auto builder = LLVMCreateBuilderInContext(context);
+	LLVMPositionBuilderAtEnd(builder, LLVMAppendBasicBlockInContext(context, function, "entry"));
+
+	const auto input = effect.zero_source ? LLVMConstInt(word, 0, false) : LLVMGetParam(function, 0);
+	const auto immediate = LLVMConstInt(word, effect.immediate, false);
+	LLVMValueRef result = nullptr;
+
+	switch (effect.operation)
+	{
+	case ppu_leaf_operation::add:
+		result = LLVMBuildAdd(builder, input, immediate, "result");
+		break;
+	case ppu_leaf_operation::bit_or:
+		result = LLVMBuildOr(builder, input, immediate, "result");
+		break;
+	case ppu_leaf_operation::bit_xor:
+		result = LLVMBuildXor(builder, input, immediate, "result");
+		break;
+	}
+
+	LLVMBuildRet(builder, result);
+	LLVMDisposeBuilder(builder);
+}
+
+struct ppu_leaf_code
+{
+	// Own the LLVM engine and its private code allocation through every call.
+	std::unique_ptr<jit_compiler> owner;
+	u64 (*entry)(u64);
+};
+
+static std::shared_ptr<const ppu_leaf_code> ppu_build_leaf(const ppu_leaf_effect& effect)
+{
+	auto jit = jit_compiler::create_private(g_cfg.core.llvm_cpu.to_string());
+	if (!jit)
+		return {};
+
+	auto module = std::make_unique<llvm::Module>("ppu_leaf", jit->get_context());
+	module->setTargetTriple(llvm::Triple(jit_compiler::triple1()));
+	module->setDataLayout(jit->get_engine().getTargetMachine()->createDataLayout());
+	ppu_emit_leaf(llvm::wrap(module.get()), effect);
+
+	std::string error;
+	if (!jit->try_add(std::move(module), error) || !jit->try_fin(error))
+	{
+		ppu_log.warning("LLVM: guarded leaf compilation failed: %s", error);
+		return {};
+	}
+
+	const auto entry = jit->get("ppu_leaf");
+	if (!entry)
+		return {};
+
+	return std::make_shared<ppu_leaf_code>(ppu_leaf_code{std::move(jit), reinterpret_cast<u64(*)(u64)>(entry)});
+}
+
+class ppu_leaf_cache
+{
+	struct slot
+	{
+		std::shared_ptr<const ppu_leaf_code> code;
+		u64 generation = 0;
+		u32 address = 0;
+		u32 opcode = 0;
+		bool failed = false;
+	};
+
+	std::array<slot, 4> m_slots{};
+	std::mutex m_mutex;
+	std::atomic<bool> m_building{false};
+
+public:
+	std::shared_ptr<const ppu_leaf_code> acquire(u32 address, u32 opcode, const std::optional<ppu_leaf_effect>& effect)
+	{
+		auto& current = m_slots[(address / 4) % m_slots.size()];
+		std::shared_ptr<const ppu_leaf_code> retired;
+		u64 generation;
+
+		{
+			std::lock_guard lock(m_mutex);
+			if (current.address != address || current.opcode != opcode)
+			{
+				retired = std::move(current.code);
+				current = {nullptr, current.generation + 1, address, opcode, false};
+			}
+
+			if (current.code || current.failed || !effect || m_building.exchange(true))
+				return current.code;
+
+			generation = current.generation;
+		}
+
+		struct release_compiler
+		{
+			std::atomic<bool>& busy;
+			~release_compiler() { busy.store(false); }
+		} release{m_building};
+
+		retired.reset();
+		auto compiled = ppu_build_leaf(*effect);
+		std::lock_guard lock(m_mutex);
+		if (current.generation != generation)
+			return {};
+
+		current.failed = !compiled;
+		current.code = compiled;
+		return compiled;
+	}
+};
+#endif
+
+static void ppu_stale_instruction(ppu_thread& ppu, u64 addr, u32 opcode)
+{
+	ppu.cia = ::narrow<u32>(addr);
+	if (!ppu.test_stopped())
+	{
+		// The guard already fetched this instruction. Decode that same word
+		// once, then return to dispatch rather than continuing stale code.
+#ifdef LLVM_AVAILABLE
+		const auto effect = ppu_decode_leaf(opcode);
+		const auto code = g_fxo->get<ppu_leaf_cache>().acquire(ppu.cia, opcode, effect);
+		if (ppu.test_stopped())
+			return;
+
+		if (code)
+		{
+			const auto input = effect->zero_source ? 0 : ppu.gpr[effect->source];
+			ppu.gpr[effect->dest] = code->entry(input);
+			ppu.cia += 4;
+			return;
+		}
+#endif
+		g_fxo->get<ppu_interpreter_rt>().decode(opcode)(ppu, {opcode}, vm::_ptr<u32>(ppu.cia), &ppu_ret);
+	}
+}
+
+static void ppu_stale_instruction_link(ppu_thread& ppu, u64 addr, u32 opcode)
+{
+#ifdef LLVM_AVAILABLE
+	// Retire only the generation we entered. The normal fallback executes
+	// this instruction before a later dispatcher miss can request a rebuild.
+	if (const auto active = ppu_guarded_execution::current; active &&
+		g_fxo->get<ppu_guarded_dispatch_table>().invalidate(active->entry_pc, active->lease, !!ppu_decode_leaf(opcode)))
+	{
+		ppu_log.notice("LLVM: retired guarded PPU generation after live change at 0x%x", addr);
+	}
+#endif
+	ppu_stale_instruction(ppu, addr, opcode);
 }
 
 static void ppu_trace(u64 addr)
@@ -3263,6 +4273,7 @@ static bool ppu_store_reservation(ppu_thread& ppu, u32 addr, u64 reg_value)
 			auto range_lock = vm::alloc_range_lock();
 			bool success = false;
 			{
+				ppu.state += cpu_flag::wait; // for vm::writer_lock
 				rsx::reservation_lock rsx_lock(addr, 128);
 
 				auto& super_data = *vm::get_super_ptr<spu_rdata_t>(addr);
@@ -3285,6 +4296,7 @@ static bool ppu_store_reservation(ppu_thread& ppu, u32 addr, u64 reg_value)
 			}
 			vm::free_range_lock(range_lock);
 
+			static_cast<void>(ppu.test_stopped());
 			return success;
 		}
 
@@ -3472,6 +4484,7 @@ namespace
 	// Compiled PPU module info
 	struct jit_module
 	{
+		std::mutex link_mutex;
 		std::vector<void(*)(u8*, u64)> symbol_resolvers;
 		std::vector<std::shared_ptr<jit_compiler>> pjit;
 		bool init = false;
@@ -3482,7 +4495,7 @@ namespace
 		struct bucket_t
 		{
 			shared_mutex mutex;
-			std::unordered_map<std::string, jit_module> map;
+			std::unordered_map<std::string, std::shared_ptr<jit_module>> map;
 		};
 
 		std::array<bucket_t, 256> buckets;
@@ -3509,18 +4522,20 @@ namespace
 			return buckets[final_index % std::size(buckets)];
 		}
 
-		jit_module& get(const std::string& name)
+		std::shared_ptr<jit_module> get(const std::string& name)
 		{
 			bucket_t& bucket = get_bucket(name);
 			std::lock_guard lock(bucket.mutex);
-			return bucket.map.emplace(name, jit_module{}).first->second;
+			if (const auto found = bucket.map.find(name); found != bucket.map.end())
+				return found->second;
+			return bucket.map.emplace(name, std::make_shared<jit_module>()).first->second;
 		}
 
 		void remove(const std::string& name) noexcept
 		{
 			bucket_t& bucket = get_bucket(name);
 
-			jit_module to_destroy{};
+			std::shared_ptr<jit_module> to_destroy;
 
 			std::lock_guard lock(bucket.mutex);
 			const auto found = bucket.map.find(name);
@@ -3540,21 +4555,20 @@ namespace
 				return;
 			}
 
-			to_destroy.pjit = std::move(found->second.pjit);
-			to_destroy.symbol_resolvers = std::move(found->second.symbol_resolvers);
+			to_destroy = std::move(found->second);
 
 			bucket.map.erase(found);
 		}
 
 		jit_module_manager& operator=(thread_state s) noexcept
 		{
-			if (s == thread_state::destroying_context)
+			if (s == thread_state::destroying_context && !ppu_llvm_opcode_guard_enabled())
 			{
 				for (auto& buck : buckets)
 				{
 					for (auto& mod : buck.map)
 					{
-						for (auto& jit : mod.second.pjit)
+						for (auto& jit : mod.second->pjit)
 						{
 							*jit = s;
 						}
@@ -3981,7 +4995,7 @@ extern void ppu_precompile(std::vector<std::string>& dir_queue, std::vector<ppu_
 							// Try to read from that address
 							if (const u128 klic_value = read_from_ptr_unsafe<u128>(klic_ptr))
 							{
-								if (!std::count_if(decrypt_klics.begin(), decrypt_klics.end(), FN(std::memcmp(&x, &klic_value, 16) == 0)))
+								if (std::ranges::none_of(decrypt_klics, FN(std::memcmp(&x, &klic_value, 16) == 0)))
 								{
 									decrypt_klics.emplace_back(klic_value);
 								}
@@ -4128,10 +5142,12 @@ extern void ppu_precompile(std::vector<std::string>& dir_queue, std::vector<ppu_
 					continue;
 				}
 
-				if (auto prx = ppu_load_prx(obj, true, path, offset))
+				std::shared_ptr<const ppu_private_compile_image> analysed_image;
+				if (auto prx = ppu_load_prx(obj, true, path, offset, nullptr,
+					ppu_llvm_opcode_guard_enabled() ? &analysed_image : nullptr))
 				{
 					obj.clear(), src.close(); // Clear decrypted file and elf object memory
-					ppu_initialize(*prx, false, file_size);
+					ppu_initialize_image(*prx, false, file_size, true, analysed_image.get());
 					ppu_finalize(*prx, true);
 					continue;
 				}
@@ -4176,18 +5192,26 @@ extern void ppu_precompile(std::vector<std::string>& dir_queue, std::vector<ppu_
 						break;
 					}
 
+					std::shared_ptr<const ppu_private_compile_image> analysed_image;
 					// Participate in thread execution limitation (takes a long time)
-					if (std::lock_guard lock(g_fxo->get<jit_core_allocator>().sem); !ovlm->analyse(0, ovlm->entry, ovlm->seg0_code_end, ovlm->applied_patches, std::vector<u32>{}, []()
+					const auto analyse = [&]
 					{
-						return Emu.IsStopped();
-					}))
+						std::lock_guard lock(g_fxo->get<jit_core_allocator>().sem);
+						if (ppu_llvm_opcode_guard_enabled())
+						{
+							analysed_image = ppu_analyse_private_image(*ovlm, ovlm->entry, ovlm->seg0_code_end);
+							return !!analysed_image;
+						}
+						return ovlm->analyse(0, ovlm->entry, ovlm->seg0_code_end, ovlm->applied_patches, {}, [] { return Emu.IsStopped(); });
+					};
+					if (!analyse())
 					{
 						// Emulation stopped
 						break;
 					}
 
 					obj.clear(), src.close(); // Clear decrypted file and elf object memory
-					ppu_initialize(*ovlm, false, file_size);
+					ppu_initialize_image(*ovlm, false, file_size, true, analysed_image.get());
 					ppu_finalize(*ovlm, true);
 					break;
 				}
@@ -4310,7 +5334,11 @@ extern void ppu_precompile(std::vector<std::string>& dir_queue, std::vector<ppu_
 						break;
 					}
 
-					if (!_main.analyse(0, _main.elf_entry, _main.seg0_code_end, _main.applied_patches, std::vector<u32>{}, [](){ return Emu.IsStopped(); }))
+					std::shared_ptr<const ppu_private_compile_image> analysed_image;
+					const bool analysed = ppu_llvm_opcode_guard_enabled()
+						? !!(analysed_image = ppu_analyse_private_image(_main, _main.elf_entry, _main.seg0_code_end))
+						: _main.analyse(0, _main.elf_entry, _main.seg0_code_end, _main.applied_patches, {}, [] { return Emu.IsStopped(); });
+					if (!analysed)
 					{
 						g_fxo->get<spu_cache>() = std::move(current_cache);
 						break;
@@ -4320,7 +5348,7 @@ extern void ppu_precompile(std::vector<std::string>& dir_queue, std::vector<ppu_
 
 					_main.name = ' '; // Make ppu_finalize work
 					Emu.ConfigurePPUCache();
-					ppu_initialize(_main, false, file_size);
+					ppu_initialize_image(_main, false, file_size, true, analysed_image.get());
 					spu_cache::initialize(false);
 					ppu_finalize(_main, true);
 					_main = {};
@@ -4343,6 +5371,194 @@ extern void ppu_precompile(std::vector<std::string>& dir_queue, std::vector<ppu_
 	});
 
 	exec_worker();
+}
+
+// Compile each startup calloc helper after validating its reachable instructions.
+static void ppu_initialize_patch_helpers()
+{
+	if (g_cfg.core.ppu_decoder != ppu_decoder_type::llvm || !g_fxo->is_init<ppu_patch_block_registry_t>())
+	{
+		return;
+	}
+
+	const auto& ranges = g_fxo->get<ppu_patch_block_registry_t>().code_ranges;
+
+	for (const auto& [start, size, patch] : ranges)
+	{
+		if (Emu.IsStopped())
+		{
+			return;
+		}
+
+		if (!size || start % 4 || size % 4 || u64(start) + size > u32{umax} ||
+			!vm::check_addr(start, vm::page_executable, size))
+		{
+			continue;
+		}
+
+		const u32 end = start + size;
+		enum : u8 { entry = 1, reachable = 2, exit = 4, hook = 8, link = 16 };
+		struct instruction
+		{
+			u32 target = 0;
+			u8 flags = 0;
+		};
+		std::vector<instruction> instructions(size / 4);
+
+		if (g_fxo->is_init<ppu_far_jumps_t>())
+		{
+			auto& jumps = g_fxo->get<ppu_far_jumps_t>();
+			reader_lock lock(jumps.mutex);
+
+			for (auto it = jumps.vals.lower_bound(start); it != jumps.vals.end() && it->first < end; ++it)
+			{
+				const auto& jump = it->second;
+				const bool direct = !jump.with_toc && jump.module_name.empty();
+				auto& inst = instructions[(it->first - start) / 4];
+				inst.target = direct ? jump.target : u32{umax};
+				inst.flags = hook | ((jump.link || !direct) ? link : 0);
+			}
+		}
+
+		std::vector<u32> pending;
+
+		auto enqueue = [&](u32 addr)
+		{
+			if (addr >= start && addr < end && addr % 4 == 0 && !(instructions[(addr - start) / 4].flags & entry))
+			{
+				instructions[(addr - start) / 4].flags |= entry;
+				pending.emplace_back(addr);
+			}
+		};
+
+		enqueue(start);
+
+		for (usz i = 0; i < pending.size(); i++)
+		{
+			for (u32 pc = pending[i]; pc < end; pc += 4)
+			{
+				auto& inst = instructions[(pc - start) / 4];
+				if (inst.flags & hook)
+				{
+					enqueue(inst.target);
+
+					if (inst.flags & link)
+					{
+						enqueue(pc + 4);
+					}
+
+					break;
+				}
+
+				const ppu_opcode_t op{vm::read32(pc)};
+				const auto type = g_ppu_itype.decode(op.opcode);
+
+				// calloc helpers must use instructions supported by the LLVM translator.
+				switch (type)
+				{
+				case ppu_itype::SC:
+					if (op.opcode == ppu_instructions::SC(0))
+					{
+						break;
+					}
+					[[fallthrough]];
+				case ppu_itype::UNK:
+				case ppu_itype::ECIWX:
+				case ppu_itype::ECOWX:
+				case ppu_itype::LSWX:
+				case ppu_itype::STSWX:
+				case ppu_itype::SUBFCO:
+				case ppu_itype::SUBFCO_:
+				case ppu_itype::SUBFEO:
+				case ppu_itype::SUBFEO_:
+				case ppu_itype::ADDEO:
+				case ppu_itype::ADDEO_:
+				case ppu_itype::ADDZEO:
+				case ppu_itype::ADDZEO_:
+				case ppu_itype::SUBFZEO:
+				case ppu_itype::SUBFZEO_:
+				case ppu_itype::SUBFMEO:
+				case ppu_itype::SUBFMEO_:
+				case ppu_itype::MULLDO:
+				case ppu_itype::MULLDO_:
+				case ppu_itype::ADDMEO:
+				case ppu_itype::ADDMEO_:
+				case ppu_itype::MULLWO:
+				case ppu_itype::MULLWO_:
+				{
+					fmt::throw_exception("Unsupported calloc instruction 0x%08x at 0x%x (helper 0x%x, patch '%s')",
+						op.opcode, pc, start, patch);
+				}
+				default: break;
+				}
+
+				if (inst.flags & reachable)
+				{
+					break;
+				}
+
+				inst.flags |= reachable;
+
+				const bool direct_branch = type == ppu_itype::B || type == ppu_itype::BC;
+				const bool indirect_branch = type == ppu_itype::BCLR || type == ppu_itype::BCCTR;
+				const bool exception = type == ppu_itype::SC || (type & ppu_itype::trap);
+				if (direct_branch)
+				{
+					enqueue((op.aa ? 0 : pc) + (type == ppu_itype::B ? +op.bt24 : +op.bt14));
+				}
+
+				if (direct_branch || indirect_branch || exception)
+				{
+					// Calls, conditional branches and exceptions may resume at the next instruction.
+					if (exception || op.lk || (type != ppu_itype::B && (op.bo & 0x14) != 0x14))
+					{
+						enqueue(pc + 4);
+					}
+					inst.flags |= exit;
+					break;
+				}
+			}
+		}
+
+		ppu_module<lv2_obj> helper;
+		helper.name = fmt::format("patch-helper-%x", start);
+		helper.cache = rpcs3::utils::get_cache_dir() + "patches/";
+		if (!fs::create_path(helper.cache))
+		{
+			fmt::throw_exception("Failed to create cache directory: %s (%s)", helper.cache, fs::g_tls_error);
+		}
+		helper.segs.push_back({start, size, 1, 5, size, vm::base(start)});
+		helper.addr_to_seg_index.emplace(start, 0);
+
+		for (u32 i = 0; i < instructions.size();)
+		{
+			if (!(instructions[i].flags & reachable))
+			{
+				i++;
+				continue;
+			}
+
+			ppu_function func;
+			func.addr = start + i * 4;
+			do
+			{
+				func.size += 4;
+				if ((instructions[i++].flags & exit) || i == instructions.size() ||
+					!(instructions[i].flags & reachable) || (instructions[i].flags & entry))
+				{
+					break;
+				}
+			}
+			while (true);
+			helper.funcs.emplace_back(std::move(func));
+		}
+
+		if (!helper.funcs.empty())
+		{
+			ppu_log.notice("Compiling allocated patch helper at 0x%x: %u blocks", start, helper.funcs.size());
+			ppu_initialize(helper);
+		}
+	}
 }
 
 extern void ppu_initialize()
@@ -4484,10 +5700,332 @@ extern void ppu_initialize()
 
 		ppu_initialize(*ptr);
 	}
+
+	ppu_initialize_patch_helpers();
 }
+
+template <u32 (*Estimate)(u32, bool)>
+static void ppu_vec_estimate(v128& v, u32 nj)
+{
+	for (u32 i = 0; i < 4; i++)
+	{
+		v._u32[i] = Estimate(v._u32[i], nj != 0);
+	}
+}
+
+struct ppu_private_compile_image
+{
+	ppu_module<lv2_obj> module;
+	std::array<u8, 20> digest{};
+};
+
+static std::array<u8, 20> ppu_digest_private_image(const ppu_module<lv2_obj>& module)
+{
+	sha1_context hash;
+	sha1_starts(&hash);
+	const auto hash_number = [&](u64 value)
+	{
+		const be_t<u64> encoded = value;
+		sha1_update(&hash, reinterpret_cast<const u8*>(&encoded), sizeof(encoded));
+	};
+	hash_number(module.is_relocatable);
+	hash_number(static_cast<u8>(module.attr));
+	hash_number(module.local_bounds.first);
+	hash_number(module.local_bounds.second);
+	hash_number(module.segs.size());
+	for (const auto& seg : module.segs)
+	{
+		hash_number(seg.addr);
+		hash_number(seg.size);
+		hash_number(seg.type);
+		hash_number(seg.flags);
+		hash_number(seg.filesz);
+		if (seg.size)
+			sha1_update(&hash, static_cast<const u8*>(seg.ptr), seg.size);
+	}
+	hash_number(module.addr_to_seg_index.size());
+	for (const auto& [addr, index] : module.addr_to_seg_index)
+	{
+		hash_number(addr);
+		hash_number(index);
+	}
+	hash_number(module.relocs.size());
+	for (const auto& reloc : module.relocs)
+	{
+		hash_number(reloc.addr);
+		hash_number(reloc.type);
+		hash_number(reloc.data);
+	}
+	hash_number(module.funcs.size());
+	for (const auto& func : module.funcs)
+	{
+		hash_number(func.addr);
+		hash_number(func.toc);
+		hash_number(func.size);
+		hash_number(func.blocks.size());
+		for (const auto& [addr, size] : func.blocks)
+		{
+			hash_number(addr);
+			hash_number(size);
+		}
+	}
+	hash_number(module.excluded_funcs.size());
+	for (u32 addr : module.excluded_funcs)
+		hash_number(addr);
+	hash_number(module.applied_patches.size());
+	for (u32 addr : module.applied_patches)
+		hash_number(addr);
+	std::array<u8, 20> digest{};
+	sha1_finish(&hash, digest.data());
+	return digest;
+}
+
+static void ppu_copy_module_metadata(ppu_module<lv2_obj>& module, const ppu_module<lv2_obj>& source)
+{
+	module.copy_part(source);
+	module.parent = nullptr;
+	module.allocations.clear();
+	module.funcs = source.funcs;
+	module.relocs = source.relocs;
+	module.secs = source.secs;
+	module.local_bounds = source.local_bounds;
+	module.excluded_funcs = source.excluded_funcs;
+	module.applied_patches = source.applied_patches;
+	module.stub_addr_to_constant_state_of_registers = source.stub_addr_to_constant_state_of_registers;
+	module.cache = source.cache;
+	module.analysed_from = source.analysed_from;
+	module.offset = source.offset;
+	for (auto& section : module.secs)
+		section.ptr = nullptr;
+}
+
+static ppu_private_compile_image ppu_allocate_private_image(const ppu_module<lv2_obj>& source)
+{
+	ppu_private_compile_image result;
+	auto& module = result.module;
+	ppu_copy_module_metadata(module, source);
+	for (auto& seg : module.segs)
+	{
+		if (!seg.size)
+		{
+			seg.ptr = nullptr;
+			continue;
+		}
+
+		// Match the virtual loader's segment padding for the translator.
+		const usz capacity = static_cast<usz>(((u64{seg.size} + 0xffff) & ~u64{0xffff}) + 4096);
+		auto bytes = std::shared_ptr<u8[]>(new u8[capacity]{});
+		seg.ptr = bytes.get();
+		module.allocations.push_back(std::move(bytes));
+	}
+	return result;
+}
+
+static std::optional<ppu_private_compile_image> ppu_capture_private_image(const ppu_module<lv2_obj>& source, bool digest = true)
+{
+	// Only the internal virtual loaders may call this after their patches and
+	// analysis. Their allocations cover the entire logical segment plus padding.
+	if (source.parent || source.segs.empty() || !source.segs[0].size || source.allocations.empty())
+		return {};
+
+	for (const auto& seg : source.segs)
+	{
+		if (!seg.size)
+			continue;
+		if (!seg.ptr || seg.ptr == vm::base(seg.addr) || seg.filesz > seg.size ||
+			u64{seg.addr} + seg.size + 0xffff > u32{umax} ||
+			!std::ranges::any_of(source.allocations, [&](const auto& bytes) { return bytes.get() == seg.ptr; }))
+			return {};
+	}
+	for (const auto& [addr, index] : source.addr_to_seg_index)
+	{
+		if (index >= source.segs.size() || source.segs[index].addr != addr || !source.segs[index].size)
+			return {};
+	}
+
+	auto result = ppu_allocate_private_image(source);
+	for (usz i = 0; i < source.segs.size(); ++i)
+	{
+		const auto& seg = source.segs[i];
+		if (seg.size)
+			std::memcpy(result.module.segs[i].ptr, seg.ptr, seg.size);
+	}
+	if (digest)
+		result.digest = ppu_digest_private_image(result.module);
+	return result;
+}
+
+std::shared_ptr<const ppu_private_compile_image> ppu_analyse_private_image(const ppu_module<lv2_obj>& source, u32 entry, u32 code_end,
+	u32 lib_toc, const std::vector<u32>& exports)
+{
+	auto image = ppu_capture_private_image(source, false);
+	if (!image)
+	{
+		ppu_log.warning("LLVM: refusing private analysis without owned segment input for '%s'", source.path);
+		return {};
+	}
+	image->module.funcs.clear();
+	image->module.attr = {};
+	if (!image->module.analyse(lib_toc, entry, code_end, image->module.applied_patches, exports, [] { return Emu.IsStopped(); }))
+		return {};
+
+	image->digest = ppu_digest_private_image(image->module);
+	return std::make_shared<ppu_private_compile_image>(std::move(*image));
+}
+
+#ifdef LLVM_AVAILABLE
+struct ppu_live_recipe
+{
+	ppu_module<lv2_obj> module;
+	std::vector<vm::guest_snapshot_range> ranges;
+};
+
+struct ppu_live_refresh
+{
+	ppu_guarded_dispatch_table::ticket request;
+	vm::guest_snapshot_stamp stamp;
+	bool published = false;
+};
+
+static std::shared_ptr<const ppu_live_recipe> ppu_make_live_recipe(const ppu_module<lv2_obj>& source)
+{
+	if (source.parent || !source.analysed_from || source.segs.empty() || !source.segs[0].size)
+		return {};
+
+	auto recipe = std::make_shared<ppu_live_recipe>();
+	for (const auto& seg : source.segs)
+	{
+		if (!seg.size)
+			continue;
+		if (seg.ptr != vm::base(seg.addr) || seg.filesz > seg.size || u64{seg.addr} + seg.size + 0xffff > u32{umax})
+			return {};
+		recipe->ranges.push_back({seg.addr, seg.size});
+	}
+	ppu_copy_module_metadata(recipe->module, source);
+	recipe->module.funcs.clear();
+	return recipe;
+}
+
+static void ppu_rebuild_live_module(const ppu_guarded_dispatch_table::ticket& request)
+{
+	if (Emu.IsStopped())
+		return;
+
+	ppu_live_refresh refresh{request, {}, false};
+	const auto& recipe = *request->recipe;
+	const auto base = recipe.module.segs[0].addr;
+	auto image = ppu_allocate_private_image(recipe.module);
+	const auto status = vm::try_with_guest_snapshot(recipe.ranges, +[](void* opaque) noexcept
+	{
+		for (const auto& seg : static_cast<ppu_private_compile_image*>(opaque)->module.segs)
+		{
+			if (seg.size)
+				std::memcpy(seg.ptr, vm::get_super_ptr<const u8>(seg.addr), seg.size);
+		}
+	}, &image, &refresh.stamp);
+	if (status != vm::guest_snapshot_result::ok)
+	{
+		if (!vm::guest_snapshot_retryable(status))
+		{
+			g_fxo->get<ppu_guarded_dispatch_table>().abandon_refresh(request);
+			ppu_log.warning("LLVM: live PPU capture at 0x%x rejected by VM (%u)", base, static_cast<u32>(status));
+		}
+		return;
+	}
+
+	const auto& inputs = *recipe.module.analysed_from;
+	image.module.attr = {};
+	if (!image.module.analyse(inputs.lib_toc, inputs.entry, inputs.end, image.module.applied_patches, inputs.exports,
+		[] { return Emu.IsStopped(); }))
+		return;
+	image.digest = ppu_digest_private_image(image.module);
+	ppu_initialize_image(recipe.module, false, 0, false, &image, &refresh);
+	if (refresh.published)
+		ppu_log.notice("LLVM: published refreshed PPU module at 0x%x", base);
+}
+
+class ppu_live_refresh_worker
+{
+	std::mutex m_mutex;
+	std::condition_variable m_ready;
+	ppu_guarded_dispatch_table::ticket m_request;
+	bool m_compiling = false;
+	bool m_stopping = false;
+
+public:
+	static constexpr auto thread_name = "PPU LLVM Live Compiler"sv;
+
+	void submit(ppu_guarded_dispatch_table::ticket request)
+	{
+		std::unique_lock lock(m_mutex, std::try_to_lock);
+		if (lock && !m_request && !m_compiling && !m_stopping)
+		{
+			m_request = std::move(request);
+			m_ready.notify_one();
+		}
+	}
+
+	void operator()()
+	{
+		std::unique_lock lock(m_mutex);
+		while (!m_stopping)
+		{
+			m_ready.wait(lock, [this] { return m_stopping || m_request; });
+			if (m_stopping)
+				break;
+			auto request = std::move(m_request);
+			m_compiling = true;
+			lock.unlock();
+			ppu_rebuild_live_module(request);
+			lock.lock();
+			m_compiling = false;
+		}
+	}
+
+	ppu_live_refresh_worker& operator=(thread_state)
+	{
+		std::lock_guard lock(m_mutex);
+		m_stopping = true;
+		m_request.reset();
+		m_ready.notify_one();
+		return *this;
+	}
+};
+
+static void ppu_try_live_refresh(ppu_thread& ppu)
+{
+	if (auto request = g_fxo->get<ppu_guarded_dispatch_table>().begin_refresh(ppu.cia))
+		g_fxo->get<named_thread<ppu_live_refresh_worker>>().submit(std::move(request));
+}
+#endif
 
 bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_size)
 {
+	return ppu_initialize_image(info, check_only, file_size, false);
+}
+
+static bool ppu_initialize_image(const ppu_module<lv2_obj>& source, bool check_only, u64 file_size, bool loader_private, const ppu_private_compile_image* private_image, ppu_live_refresh* refresh)
+{
+	const bool guarded = ppu_llvm_opcode_guard_enabled();
+#ifdef LLVM_AVAILABLE
+	std::optional<ppu_private_compile_image> captured_image;
+	if (!private_image && guarded && loader_private && g_cfg.core.ppu_decoder == ppu_decoder_type::llvm)
+	{
+		captured_image = ppu_capture_private_image(source);
+		if (!captured_image)
+		{
+			ppu_log.warning("LLVM: refusing private compilation without owned segment input for '%s'", source.path);
+			return false;
+		}
+		private_image = &*captured_image;
+	}
+	const auto& info = private_image ? private_image->module : source;
+#else
+	static_cast<void>(loader_private);
+	static_cast<void>(private_image);
+	static_cast<void>(refresh);
+	const auto& info = source;
+#endif
 	ppu_log.notice("Entering ppu_initialize(const ppu_module&..)");
 
 	struct log_guard
@@ -4553,6 +6091,7 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 			{ "__trap", reinterpret_cast<u64>(&ppu_trap) },
 			{ "__error", reinterpret_cast<u64>(&ppu_error) },
 			{ "__check", reinterpret_cast<u64>(&ppu_check) },
+			{ "__stale_instruction", reinterpret_cast<u64>(&ppu_stale_instruction_link) },
 			{ "__trace", reinterpret_cast<u64>(&ppu_trace) },
 			{ "__syscall", reinterpret_cast<u64>(ppu_execute_syscall) },
 			{ "__get_tb", reinterpret_cast<u64>(get_timebased_time) },
@@ -4566,7 +6105,15 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 			{ "__escape", reinterpret_cast<u64>(+ppu_escape) },
 			{ "__read_maybe_mmio32", reinterpret_cast<u64>(+ppu_read_mmio_aware_u32) },
 			{ "__write_maybe_mmio32", reinterpret_cast<u64>(+ppu_write_mmio_aware_u32) },
+			{ "__vrefp", reinterpret_cast<u64>(&ppu_vec_estimate<ppu_vrefp>) },
+			{ "__vrsqrtefp", reinterpret_cast<u64>(&ppu_vec_estimate<ppu_vrsqrtefp>) },
+			{ "__vexptefp", reinterpret_cast<u64>(&ppu_vec_estimate<ppu_vexptefp>) },
+			{ "__vlogefp", reinterpret_cast<u64>(&ppu_vec_estimate<ppu_vlogefp>) },
 		};
+
+#ifdef LLVM_AVAILABLE
+		link_table.emplace("__collect_guarded_ppu_entry", reinterpret_cast<u64>(&ppu_collect_guarded_entry));
+#endif
 
 		for (u64 index = 0; index < 1024; index++)
 		{
@@ -4604,7 +6151,7 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 #ifdef LLVM_AVAILABLE
 	std::optional<scoped_progress_dialog> progress_dialog;
 
-	if (!check_only)
+	if (!check_only && !refresh)
 	{
 		// Initialize progress dialog
 		progress_dialog.emplace(get_localized_string(localized_string_id::PROGRESS_DIALOG_LOADING_PPU_MODULES));
@@ -4613,7 +6160,15 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 	jit_write_guard jit_guard;
 
 	// Permanently loaded compiled PPU modules (name -> data)
-	jit_module& jit_mod = g_fxo->get<jit_module_manager>().get(cache_path + "_" + std::to_string(std::bit_cast<usz>(info.segs[0].ptr)));
+	const auto module = refresh ? std::make_shared<jit_module>() : g_fxo->get<jit_module_manager>().get(cache_path + "_" + std::to_string(std::bit_cast<usz>(source.segs[0].ptr)));
+	auto& jit_mod = *module;
+	std::unique_lock link_lock(jit_mod.link_mutex, std::defer_lock);
+	if (guarded)
+	{
+		link_lock.lock();
+		if (jit_mod.init)
+			return false;
+	}
 
 	// Compiler instance (deferred initialization)
 	std::vector<std::shared_ptr<jit_compiler>>& jits = jit_mod.pjit;
@@ -4627,57 +6182,73 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 	// Difference between function name and current location
 	const u32 reloc = info.is_relocatable ? ::at32(info.segs, 0).addr : 0;
 
-	// Info sent to threads
-	std::vector<std::pair<std::string, ppu_module<lv2_obj>>> workload;
+	// Relocatable objects normally key off the original image and function layout.
+	// Patches and savestates can change instructions without changing either input.
+	std::optional<std::array<u8, 20>> relocatable_code_hash;
+	if (info.is_relocatable && (!info.applied_patches.empty() || Emu.DeserialManager()))
+	{
+		const auto& code = info.segs[0];
+		sha1_context ctx;
+		sha1_starts(&ctx);
+		sha1_update(&ctx, static_cast<const u8*>(code.ptr), code.size);
+		sha1_finish(&ctx, relocatable_code_hash.emplace().data());
+	}
 
 	// Info to load to main JIT instance (true - compiled)
-	std::vector<std::pair<std::string, bool>> link_workload;
+	struct link_entry
+	{
+		std::string obj_name;
+		bool is_compiled = false;
+		bool drop = false;
+		std::unique_ptr<llvm::MemoryBuffer> object;
+		ppu_module<lv2_obj> part;
+	};
+	std::vector<link_entry> link_workload;
 
-	bool compiled_new = false;
-
-	bool has_mfvscr = false;
-
-	const bool is_being_used_in_emulation = vm::base(info.segs[0].addr) == info.segs[0].ptr;
+	const bool is_being_used_in_emulation = vm::base(source.segs[0].addr) == source.segs[0].ptr;
+	const char* audit_private = std::getenv("RPCS3_PPU_PRIVATE_IMAGE_AUDIT");
+	const bool audit_private_cache = private_image && (refresh || (audit_private && std::string_view(audit_private) == "1"));
 
 	const cpu_thread* cpu = cpu_thread::get_current();
-
-	for (auto& func : info.get_funcs())
+	ppu_guarded_dispatch_table::ticket guarded_publication;
+	if (guarded && !check_only && is_being_used_in_emulation && !jit_mod.init)
 	{
-		if (func.size == 0)
-		{
-			continue;
-		}
+		guarded_publication = refresh ? refresh->request : g_fxo->get<ppu_guarded_dispatch_table>().prepare(
+			info.segs[0].addr, info.segs[0].size, info.segs, ppu_make_live_recipe(source));
+	}
 
-		for (const auto [addr, size] : func)
+	// MFVSCR only matters for codegen with accurate SAT bit
+	const bool has_mfvscr = g_cfg.core.ppu_set_sat_bit && [&info]()
+	{
+		for (const auto& func : info.get_funcs())
 		{
-			if (size == 0)
+			if (func.size == 0)
 			{
 				continue;
 			}
 
-			auto i_ptr = ensure(info.get_ptr<u32>(addr));
-
-			for (u32 i = addr; i < addr + size; i += 4, i_ptr++)
+			for (const auto [addr, size] : func)
 			{
-				if (g_ppu_itype.decode(*i_ptr) == ppu_itype::MFVSCR)
+				if (size == 0)
 				{
-					ppu_log.warning("MFVSCR found");
-					has_mfvscr = true;
-					break;
+					continue;
+				}
+
+				auto i_ptr = ensure(info.get_ptr<u32>(addr));
+
+				for (u32 i = addr; i < addr + size; i += 4, i_ptr++)
+				{
+					if (g_ppu_itype.decode(*i_ptr) == ppu_itype::MFVSCR)
+					{
+						ppu_log.warning("MFVSCR found");
+						return true;
+					}
 				}
 			}
-
-			if (has_mfvscr)
-			{
-				break;
-			}
 		}
 
-		if (has_mfvscr)
-		{
-			break;
-		}
-	}
+		return false;
+	}();
 
 	// Limit how many modules are per JIt instance
 	// Advantage to lower the limit:
@@ -4685,9 +6256,9 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 	// Its disadvantage:
 	// 1. B instruction can wander up to 16MB relatively to its range,
 	// each additional split of JIT instance results in a downgraded version of around (100% / N-1th) - (100% / Nth) percent of instructions
-	// where N is the total amunt of JIT instances
+	// where N is the total amount of JIT instances
 	// Subject to change
-	constexpr u32 c_moudles_per_jit = 100;
+	constexpr u32 c_modules_per_jit = 100;
 
 	std::shared_ptr<std::pair<u32, u32>> local_jit_bounds = std::make_shared<std::pair<u32, u32>>(u32{umax}, 0);
 
@@ -4920,12 +6491,14 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 		return code_ptr;
 	};
 
-	if (has_mfvscr && g_cfg.core.ppu_set_sat_bit)
+	if (has_mfvscr)
 	{
 		info.attr += ppu_attr::has_mfvscr;
 	}
 
-	while (!jit_mod.init && fpos < info.get_funcs().size())
+	const auto all_funcs = info.get_funcs();
+
+	while (!jit_mod.init && fpos < all_funcs.size())
 	{
 		// Copy module information
 		ppu_module<lv2_obj> part;
@@ -4935,9 +6508,9 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 		usz bsize = 0;
 		usz bcount = 0;
 
-		while (fpos < info.get_funcs().size())
+		while (fpos < all_funcs.size())
 		{
-			auto& func = info.get_funcs()[fpos];
+			auto& func = all_funcs[fpos];
 
 			if (!func.size)
 			{
@@ -4957,16 +6530,18 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 			{
 				auto targets = g_fxo->get<ppu_far_jumps_t>().get_targets(func.addr, func.size);
 
-				for (auto [source, target] : targets)
+				if (!private_image)
 				{
-					auto far_jump = ensure(g_fxo->get<ppu_far_jumps_t>().gen_jump(source));
-
-					if (source == func.addr)
+					for (auto [hook, target] : targets)
 					{
-						(*shared_map)[func.addr] = reinterpret_cast<u64>(far_jump);
-					}
+						auto far_jump = ensure(g_fxo->get<ppu_far_jumps_t>().gen_jump(hook));
+						if (hook == func.addr)
+						{
+							(*shared_map)[func.addr] = reinterpret_cast<u64>(far_jump);
+						}
 
-					ppu_register_function_at(source, 4, far_jump);
+						ppu_register_function_at(hook, 4, far_jump);
+					}
 				}
 
 				if (!targets.empty())
@@ -4996,6 +6571,13 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 			sha1_context ctx;
 			u8 output[20];
 			sha1_starts(&ctx);
+			if (audit_private_cache)
+				sha1_update(&ctx, private_image->digest.data(), private_image->digest.size());
+
+			if (relocatable_code_hash)
+			{
+				sha1_update(&ctx, relocatable_code_hash->data(), relocatable_code_hash->size());
+			}
 
 			int has_dcbz = !!g_cfg.core.accurate_cache_line_stores;
 
@@ -5006,7 +6588,7 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 					continue;
 				}
 
-				if (std::count(part.excluded_funcs.begin(), part.excluded_funcs.end(), func.addr))
+				if (std::ranges::contains(part.excluded_funcs, func.addr))
 				{
 					continue;
 				}
@@ -5087,7 +6669,9 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 				sha1_update(&ctx, ensure(info.get_ptr<const u8>(func.addr)), func.size);
 			}
 
-			if (fpos >= info.get_funcs().size() || module_counter % c_moudles_per_jit == c_moudles_per_jit - 1)
+			const bool has_symbol_resolver = fpos >= all_funcs.size() || (module_counter % c_modules_per_jit) == (c_modules_per_jit - 1);
+
+			if (has_symbol_resolver)
 			{
 				// Hash the entire function grouped addresses for the integrity of the symbol resolver function
 				// Potentially occuring during patches
@@ -5147,13 +6731,15 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 				_reserved_for_backwards_compatibility,
 				accurate_cache_line_stores,
 				reservations_128_byte,
-				greedy_mode,
+				_reserved_for_backwards_compatibility_2,
 				accurate_sat,
 				accurate_fpcc,
 				accurate_vnan,
 				accurate_nj_mode,
 				contains_symbol_resolver,
 				daz_and_ftz,
+				accurate_vest,
+				guarded_instruction_fetch,
 
 				__bitset_enum_max
 			};
@@ -5172,9 +6758,7 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 				settings += ppu_settings::accurate_cache_line_stores;
 			if (g_cfg.core.ppu_128_reservations_loop_max_length)
 				settings += ppu_settings::reservations_128_byte;
-			if (g_cfg.core.ppu_llvm_greedy_mode)
-				settings += ppu_settings::greedy_mode;
-			if (has_mfvscr && g_cfg.core.ppu_set_sat_bit)
+			if (has_mfvscr)
 				settings += ppu_settings::accurate_sat;
 			if (g_cfg.core.ppu_set_fpcc)
 				settings += ppu_settings::accurate_fpcc, fmt::throw_exception("FPCC Not implemented");
@@ -5182,13 +6766,19 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 				settings += ppu_settings::accurate_vnan, settings -= ppu_settings::fixup_vnan, fmt::throw_exception("VNAN Not implemented");
 			if (g_cfg.core.ppu_use_nj_bit)
 				settings += ppu_settings::accurate_nj_mode, fmt::throw_exception("NJ Not implemented");
-			if (fpos >= info.get_funcs().size() || module_counter % c_moudles_per_jit == c_moudles_per_jit - 1)
+			if (has_symbol_resolver)
 				settings += ppu_settings::contains_symbol_resolver; // Avoid invalidating all modules for this purpose
 			if (g_cfg.core.set_daz_and_ftz)
 				settings += ppu_settings::daz_and_ftz;
+			if (g_cfg.core.ppu_set_vest)
+				settings += ppu_settings::accurate_vest;
+			if (ppu_llvm_opcode_guard_enabled())
+				settings += ppu_settings::guarded_instruction_fetch;
 
-			// Write version, hash, CPU, settings
-			fmt::append(obj_name, "v8-kusa-%s-%s-%s.obj", fmt::base57(output, 16), fmt::base57(settings), jit_compiler::cpu(g_cfg.core.llvm_cpu.to_string()));
+			// Guarded resolvers collect a generation instead of writing the raw table.
+			// Keep ordinary LLVM's object identity unchanged.
+			const u32 cache_version = audit_private_cache ? 14 : guarded ? 13 : 9;
+			fmt::append(obj_name, "v%u-kusa-%s-%s-%s.obj", cache_version, fmt::base57(output, 16), fmt::base57(settings), jit_compiler::cpu(g_cfg.core.llvm_cpu.to_string()));
 		}
 
 		if (cpu ? cpu->state.all_of(cpu_flag::exit) : Emu.IsStopped())
@@ -5197,43 +6787,90 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 		}
 
 		module_counter++;
+		link_workload.push_back(link_entry{
+			.obj_name = std::move(obj_name),
+			.is_compiled = false,
+			.drop = false,
+			.object = nullptr,
+			.part = std::move(part)
+		});
+	}
 
-		if (!check_only)
-		{
-			link_workload.emplace_back(obj_name, false);
-		}
+	// Multithreaded load_object
+	atomic_t<bool> compiled_new = false;
+	{
+		atomic_t<bool> check_only_needs_compilation = false;
 
-		// Check object file
-		if (jit_compiler::check(cache_path + obj_name))
+		const usz thread_count = std::min<usz>(link_workload.size(), rpcs3::utils::get_max_threads());
+		const usz num_threads_succeeded = map_workload("PPU Loader "sv, thread_count, link_workload.size(), [&](usz index)
 		{
-			if (!is_being_used_in_emulation && !check_only)
+			if (check_only_needs_compilation || (cpu ? cpu->state.all_of(cpu_flag::exit) : Emu.IsStopped()))
 			{
-				ppu_log.success("LLVM: Module exists: %s", obj_name);
-				link_workload.pop_back();
+				return;
 			}
 
-			continue;
+			link_entry& entry = ::at32(link_workload, index);
+
+			// Check object file
+			if (auto object = jit_compiler::load_object(cache_path + entry.obj_name))
+			{
+				if (!check_only)
+				{
+					if (is_being_used_in_emulation)
+					{
+						entry.object = std::move(object);
+					}
+					else
+					{
+						ppu_log.success("LLVM: Module exists: %s", entry.obj_name);
+						entry.drop = true;
+					}
+				}
+
+				return;
+			}
+
+			if (check_only || check_only_needs_compilation)
+			{
+				check_only_needs_compilation = true;
+				return;
+			}
+
+			// Remember, used in ppu_initialize(void)
+			compiled_new = true;
+
+			// Adjust information (is_compiled)
+			entry.is_compiled = true;
+		});
+
+		if (thread_count != num_threads_succeeded)
+		{
+			ppu_log.error("%d PPU Loader thread(s) failed with an exception!", thread_count - num_threads_succeeded);
 		}
 
 		if (check_only)
 		{
-			return true;
+			return check_only_needs_compilation;
 		}
-
-		// Remember, used in ppu_initialize(void)
-		compiled_new = true;
-
-		// Adjust information (is_compiled)
-		link_workload.back().second = true;
-
-		// Fill workload list for compilation
-		workload.emplace_back(std::move(obj_name), std::move(part));
 	}
 
-	if (check_only)
+	// Remove dropped entries
+	std::erase_if(link_workload, [](const link_entry& entry) { return entry.drop; });
+
+	// Fill workload list for compilation
+	std::vector<std::pair<std::string, ppu_module<lv2_obj>>> workload;
+
+	for (link_entry& entry : link_workload)
 	{
-		return false;
+		if (entry.is_compiled)
+		{
+			workload.emplace_back(entry.obj_name, std::move(entry.part));
+		}
 	}
+
+	// Compile the parts containing a symbol resolver first (only those have jit_bounds).
+	// They take by far the longest, so starting them last would leave a long single-threaded tail.
+	std::stable_partition(workload.begin(), workload.end(), FN(!!x.second.jit_bounds));
 
 	if (g_progr_ftotal_bits && file_size)
 	{
@@ -5246,11 +6883,13 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 		// Sync variable to acquire workloads
 		atomic_t<u64> work_cv = 0;
 		atomic_t<u64> work_done = 0;
+		atomic_t<bool> compilation_failed = false;
 
 		// Update progress dialog
 		g_progr_ptotal += ::size32(workload);
 
-		*progress_dialog = get_localized_string(localized_string_id::PROGRESS_DIALOG_COMPILING_PPU_MODULES);
+		if (progress_dialog)
+			*progress_dialog = get_localized_string(localized_string_id::PROGRESS_DIALOG_COMPILING_PPU_MODULES);
 
 		const u32 thread_count = std::max<u32>(std::min<u32>(::size32(workload), rpcs3::utils::get_max_threads()), 1) - 1;
 
@@ -5263,20 +6902,22 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 		{
 			const std::add_pointer_t<atomic_t<u64>> work_cv;
 			const std::add_pointer_t<atomic_t<u64>> work_done;
+			atomic_t<bool>& compilation_failed;
 			std::vector<std::pair<std::string, ppu_module<lv2_obj>>>& workload;
-			const ppu_module<lv2_obj>& main_module;
+			const bool recoverable;
 			const std::string& cache_path;
 			const cpu_thread* cpu;
 
 			std::unique_lock<decltype(jit_core_allocator::sem)> core_lock;
 
-			thread_op(atomic_t<u64>* _work_cv, atomic_t<u64>* _work_done, std::vector<std::pair<std::string, ppu_module<lv2_obj>>>& workload
-				, const cpu_thread* cpu, const ppu_module<lv2_obj>& main_module, const std::string& cache_path, decltype(jit_core_allocator::sem)& sem) noexcept
+			thread_op(atomic_t<u64>* _work_cv, atomic_t<u64>* _work_done, atomic_t<bool>& compilation_failed, std::vector<std::pair<std::string, ppu_module<lv2_obj>>>& workload
+				, const cpu_thread* cpu, bool recoverable, const std::string& cache_path, decltype(jit_core_allocator::sem)& sem) noexcept
 
 				: work_cv(_work_cv)
 				, work_done(_work_done)
+				, compilation_failed(compilation_failed)
 				, workload(workload)
-				, main_module(main_module)
+				, recoverable(recoverable)
 				, cache_path(cache_path)
 				, cpu(cpu)
 			{
@@ -5287,8 +6928,9 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 			thread_op(const thread_op& other) noexcept
 				: work_cv(other.work_cv)
 				, work_done(other.work_done)
+				, compilation_failed(other.compilation_failed)
 				, workload(other.workload)
-				, main_module(other.main_module)
+				, recoverable(other.recoverable)
 				, cache_path(other.cache_path)
 				, cpu(other.cpu)
 			{
@@ -5306,11 +6948,12 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 				// Set low priority
 				thread_ctrl::scoped_priority low_prio(-1);
 
-				jit_write_guard jit_guard;
-
+#ifdef __APPLE__
+				pthread_jit_write_protect_np(false);
+#endif
 				for (usz i = (*work_cv)++; i < workload.size(); i = (*work_cv)++, (*work_done)++, g_progr_pdone++)
 				{
-					if (cpu ? cpu->state.all_of(cpu_flag::exit) : Emu.IsStopped())
+					if ((cpu ? cpu->state.all_of(cpu_flag::exit) : Emu.IsStopped()) || (recoverable && compilation_failed))
 					{
 						continue;
 					}
@@ -5326,7 +6969,11 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 #ifdef RPCS3_PS5
 						ppu_log.notice("PS5 LLVM stage: worker engine ready");
 #endif
-						ppu_initialize2(jit2, part, cache_path, obj_name);
+						if (!ppu_initialize2(jit2, part, cache_path, obj_name, recoverable))
+						{
+							compilation_failed = true;
+							continue;
+						}
 					}
 
 					ppu_log.success("LLVM: Compiled module %s", obj_name);
@@ -5365,13 +7012,13 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 		};
 
 		named_thread_group threads(worker_group_name, thread_count
-			, thread_op(&work_cv, &work_done, workload, cpu, info, cache_path, g_fxo->get<jit_core_allocator>().sem)
+			, thread_op(&work_cv, &work_done, compilation_failed, workload, cpu, private_image != nullptr, cache_path, g_fxo->get<jit_core_allocator>().sem)
 			, try_lock_thread);
 
 		const auto old_name = thread_ctrl::get_name();
 		thread_ctrl::set_name(worker_group_name + std::to_string(thread_count + 1));
 
-		thread_op cur_op(&work_cv, &work_done, workload, cpu, info, cache_path, g_fxo->get<jit_core_allocator>().sem);
+		thread_op cur_op(&work_cv, &work_done, compilation_failed, workload, cpu, private_image != nullptr, cache_path, g_fxo->get<jit_core_allocator>().sem);
 
 		if (try_lock_thread(thread_count, cur_op))
 		{
@@ -5383,10 +7030,12 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 		
 		thread_ctrl::set_name(old_name);
 		g_watchdog_hold_ctr--;
+		if (private_image && compilation_failed)
+			return false;
 	}
 
 	// Initialize compiler instance
-	while (jits.size() < utils::aligned_div<u64>(module_counter, c_moudles_per_jit) && is_being_used_in_emulation)
+	while (jits.size() < utils::aligned_div<u64>(module_counter, c_modules_per_jit) && is_being_used_in_emulation)
 	{
 		jits.emplace_back(std::make_shared<jit_compiler>(s_link_table, g_cfg.core.llvm_cpu.to_string(), 0, symbols_cement));
 
@@ -5408,7 +7057,8 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 			return compiled_new;
 		}
 
-		*progress_dialog = get_localized_string(localized_string_id::PROGRESS_DIALOG_LINKING_PPU_MODULES);
+		if (progress_dialog)
+			*progress_dialog = get_localized_string(localized_string_id::PROGRESS_DIALOG_LINKING_PPU_MODULES);
 
 		// Because linking is faster than compiling, consider each module linkages as a single module compilation in time
 		const bool divide_by_twenty = !workload.empty();
@@ -5420,7 +7070,7 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 
 		ppu_log.notice("Loading %u modules", link_workload.size());
 
-		for (const auto& [obj_name, is_compiled] : link_workload)
+		for (link_entry& entry : link_workload)
 		{
 			mod_index++;
 
@@ -5429,10 +7079,19 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 				break;
 			}
 
-			if (!failed_to_load && !jits[mod_index / c_moudles_per_jit]->add(cache_path + obj_name))
+			if (!failed_to_load)
 			{
-				ppu_log.error("LLVM: Failed to load module %s", obj_name);
-				failed_to_load = true;
+				auto& jit = jits[mod_index / c_modules_per_jit];
+
+				const bool ok = entry.object
+					? jit->add(std::move(entry.object), cache_path + entry.obj_name)
+					: jit->add(cache_path + entry.obj_name); // freshly compiled modules
+
+				if (!ok)
+				{
+					ppu_log.error("LLVM: Failed to load module %s", entry.obj_name);
+					failed_to_load = true;
+				}
 			}
 
 			if (mod_index % increment_link_count_at == (link_workload.size() - 1) % increment_link_count_at)
@@ -5446,9 +7105,9 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 				continue;
 			}
 
-			if (!is_compiled)
+			if (!entry.is_compiled)
 			{
-				ppu_log.success("LLVM: Loaded module #%u %s", mod_index, obj_name);
+				ppu_log.success("LLVM: Loaded module #%u %s", mod_index, entry.obj_name);
 			}
 		}
 	}
@@ -5467,7 +7126,8 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 
 	const bool showing_only_apply_stage = !g_progr_text.operator bool() && !g_progr_ptotal && !g_progr_ftotal && g_progr_ptotal.compare_and_swap_test(0, 1);
 
-	progress_dialog = get_localized_string(localized_string_id::PROGRESS_DIALOG_APPLYING_PPU_CODE);
+	if (progress_dialog)
+		progress_dialog = get_localized_string(localized_string_id::PROGRESS_DIALOG_APPLYING_PPU_CODE);
 
 	if (jits.empty())
 	{
@@ -5477,6 +7137,9 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 	}
 
 	const bool is_first = !jit_mod.init;
+	ppu_guarded_module_loader guarded_loader{.expected = info.get_funcs().size()};
+	if (guarded_publication)
+		guarded_loader.entries.reserve(guarded_loader.expected);
 
 	if (is_first)
 	{
@@ -5526,7 +7189,12 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 				index++;
 
 				ensure(sim);
-				sim(vm::g_exec_addr, info.segs[0].addr);
+				if (!guarded)
+					sim(vm::g_exec_addr, info.segs[0].addr);
+				else if (guarded_publication)
+					sim(reinterpret_cast<u8*>(&guarded_loader), info.segs[0].addr);
+				else
+					continue;
 
 				ppu_log.notice("Executed symbol resolver #%u", index);
 			}
@@ -5540,13 +7208,71 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 #endif
 	}
 
-	// Find a BLR-only function in order to copy it to all BLRs (some games need it)
-	for (const auto& func : info.get_funcs())
+	if (guarded && is_first)
 	{
-		if (func.size == 4 && *info.get_ptr<u32>(func.addr) == ppu_instructions::BLR())
+		ppu_guarded_dispatch_table::batch entries;
+		const auto owner = std::make_shared<const std::vector<std::shared_ptr<jit_compiler>>>(jits);
+		for (auto& [pc, entry] : guarded_loader.entries)
 		{
-			BLR_func = ppu_read(func.addr);
-			break;
+			entry.owner = owner;
+			if (!entries.emplace(pc, std::move(entry)).second)
+				guarded_loader.invalid = true;
+		}
+		const auto validate_mapping = [&]
+		{
+			return std::ranges::all_of(info.segs, [](const auto& seg)
+			{
+				return !seg.size || vm::check_addr(seg.addr, vm::page_allocated, seg.size);
+			}) && std::ranges::all_of(guarded_loader.entries, [](const auto& entry)
+			{
+				return vm::check_addr(entry.first, vm::page_executable, 4);
+			});
+		};
+		bool published = false;
+		auto& dispatch = g_fxo->get<ppu_guarded_dispatch_table>();
+		if (refresh && !guarded_loader.invalid)
+		{
+			auto commit = [&]
+			{
+				published = dispatch.publish_checked(guarded_publication, std::move(entries), [&]
+				{
+					return validate_mapping() && std::ranges::all_of(info.segs, [](const auto& seg)
+					{
+						return !seg.size || std::memcmp(seg.ptr, vm::get_super_ptr<const u8>(seg.addr), seg.size) == 0;
+					});
+				}, true);
+			};
+			const auto result = vm::try_with_guest_snapshot(refresh->request->recipe->ranges, +[](void* opaque) noexcept
+			{
+				(*static_cast<decltype(commit)*>(opaque))();
+			}, &commit, &refresh->stamp);
+			if (result != vm::guest_snapshot_result::ok && !vm::guest_snapshot_retryable(result))
+				dispatch.abandon_refresh(refresh->request);
+			refresh->published = published;
+		}
+		else if (!guarded_loader.invalid)
+		{
+			published = dispatch.publish_checked(guarded_publication, std::move(entries), validate_mapping);
+		}
+		if (!published)
+			ppu_log.warning("LLVM: guarded publication declined at 0x%x; keeping dispatch fallback", info.segs[0].addr);
+
+		// Entries and active gateways are the only owners once linking finishes.
+		// A dirty generation can now be reclaimed without unloading its PRX.
+		jit_mod.symbol_resolvers.clear();
+		jits.clear();
+	}
+
+	// Find a BLR-only function in order to copy it to all BLRs (some games need it)
+	if (!guarded)
+	{
+		for (const auto& func : info.get_funcs())
+		{
+			if (func.size == 4 && *info.get_ptr<u32>(func.addr) == ppu_instructions::BLR())
+			{
+				BLR_func = ppu_read(func.addr);
+				break;
+			}
 		}
 	}
 
@@ -5580,7 +7306,7 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 #endif
 }
 
-static void ppu_initialize2(jit_compiler& jit, const ppu_module<lv2_obj>& module_part, const std::string& cache_path, const std::string& obj_name)
+static bool ppu_initialize2(jit_compiler& jit, const ppu_module<lv2_obj>& module_part, const std::string& cache_path, const std::string& obj_name, bool recoverable)
 {
 #ifdef LLVM_AVAILABLE
 	using namespace llvm;
@@ -5617,7 +7343,7 @@ static void ppu_initialize2(jit_compiler& jit, const ppu_module<lv2_obj>& module
 	{
 		if (func.size)
 		{
-			if (std::count(module_part.excluded_funcs.begin(), module_part.excluded_funcs.end(), func.addr))
+			if (std::ranges::contains(module_part.excluded_funcs, func.addr))
 			{
 				continue;
 			}
@@ -5672,12 +7398,12 @@ static void ppu_initialize2(jit_compiler& jit, const ppu_module<lv2_obj>& module
 			if (Emu.IsStopped())
 			{
 				ppu_log.success("LLVM: Translation cancelled");
-				return;
+				return false;
 			}
 
 			if (mod_func.size)
 			{
-				if (std::count(module_part.excluded_funcs.begin(), module_part.excluded_funcs.end(), mod_func.addr))
+				if (std::ranges::contains(module_part.excluded_funcs, mod_func.addr))
 				{
 					continue;
 				}
@@ -5697,8 +7423,9 @@ static void ppu_initialize2(jit_compiler& jit, const ppu_module<lv2_obj>& module
 				}
 				else
 				{
-					Emu.Pause();
-					return;
+					if (!recoverable)
+						Emu.Pause();
+					return false;
 				}
 			}
 		}
@@ -5715,8 +7442,9 @@ static void ppu_initialize2(jit_compiler& jit, const ppu_module<lv2_obj>& module
 			}
 			else
 			{
-				Emu.Pause();
-				return;
+				if (!recoverable)
+					Emu.Pause();
+				return false;
 			}
 		}
 
@@ -5742,8 +7470,9 @@ static void ppu_initialize2(jit_compiler& jit, const ppu_module<lv2_obj>& module
 		{
 			out.flush();
 			ppu_log.error("LLVM: Verification failed for %s:\n%s", obj_name, result);
-			Emu.CallFromMainThread([]{ Emu.GracefulShutdown(false, true); });
-			return;
+			if (!recoverable)
+				Emu.CallFromMainThread([]{ Emu.GracefulShutdown(false, true); });
+			return false;
 		}
 
 		ppu_log.notice("LLVM: %zu functions generated (code_size=0x%x, num_func=%d, max_addr(-)min_addr=0x%x)", _module->getFunctionList().size(), guest_code_size, num_func, max_addr - min_addr);
@@ -5753,9 +7482,24 @@ static void ppu_initialize2(jit_compiler& jit, const ppu_module<lv2_obj>& module
 	ppu_log.notice("PS5 LLVM stage: object generation begin");
 #endif
 	// Load or compile module
-	jit.add(std::move(_module), cache_path);
+	if (recoverable)
+	{
+		std::string error;
+		if (!jit.try_add(std::move(_module), cache_path, error))
+		{
+			ppu_log.warning("LLVM: Private module compilation refused for '%s': %s", obj_name, error);
+			return false;
+		}
+	}
+	else
+	{
+		jit.add(std::move(_module), cache_path);
+	}
 #ifdef RPCS3_PS5
 	ppu_log.notice("PS5 LLVM stage: object generation returned");
 #endif
+	return true;
+#else
+	return false;
 #endif // LLVM_AVAILABLE
 }

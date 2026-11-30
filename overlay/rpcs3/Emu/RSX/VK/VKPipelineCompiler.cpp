@@ -4,6 +4,7 @@
 #include "VKRenderPass.h"
 #include "vkutils/device.h"
 #include "Utilities/Thread.h"
+#include "Emu/system_config.h"
 
 #include "util/sysinfo.hpp"
 
@@ -13,8 +14,7 @@ namespace vk
 	std::unique_ptr<named_thread_group<pipe_compiler>> g_pipe_compilers;
 	atomic_t<int> g_num_pipe_compilers{};
 	atomic_t<int> g_compiler_index{};
-	static VkPipelineCache g_pipeline_cache = VK_NULL_HANDLE;
-	static VkDevice g_pipeline_cache_device = VK_NULL_HANDLE;
+	VkPipelineCache g_pipeline_cache = VK_NULL_HANDLE;
 
 	pipe_compiler::pipe_compiler()
 	{
@@ -24,19 +24,28 @@ namespace vk
 	pipe_compiler::~pipe_compiler()
 	{
 		// TODO: Destroy and do cleanup
+		m_pipeline_cache = VK_NULL_HANDLE;
 	}
 
-	void pipe_compiler::initialize(const vk::render_device* pdev)
+	void pipe_compiler::initialize(const vk::render_device* pdev, VkPipelineCache pipeline_cache)
 	{
 		m_device = pdev;
+		m_pipeline_cache = pipeline_cache;
 	}
 
 	void pipe_compiler::operator()()
 	{
+		thread_ctrl::scoped_priority low_prio(-1);
+
 		while (thread_ctrl::state() != thread_state::aborting)
 		{
 			for (auto&& job : m_work_queue.pop_all())
 			{
+				if (thread_ctrl::state() == thread_state::aborting)
+				{
+					break;
+				}
+
 				if (!job.is_graphics_job)
 				{
 					auto compiled = int_compile_compute_pipe(job.compute_data, job.inputs, job.flags);
@@ -65,7 +74,7 @@ namespace vk
 		op_flags flags)
 	{
 		auto program = std::make_unique<glsl::program>(*m_device, create_info, cs_inputs);
-		program->link(flags & SEPARATE_SHADER_OBJECTS, g_pipeline_cache);
+		program->link(m_pipeline_cache, flags & SEPARATE_SHADER_OBJECTS);
 		return program;
 	}
 
@@ -76,7 +85,7 @@ namespace vk
 		op_flags flags)
 	{
 		auto program = std::make_unique<glsl::program>(*m_device, create_info, vs_inputs, fs_inputs);
-		program->link(flags & SEPARATE_SHADER_OBJECTS, g_pipeline_cache);
+		program->link(m_pipeline_cache, flags & SEPARATE_SHADER_OBJECTS);
 		return program;
 	}
 
@@ -162,13 +171,24 @@ namespace vk
 		VkPipelineColorBlendStateCreateInfo cs = create_info.state.cs;
 		cs.pAttachments = create_info.state.att_state;
 
+		VkPipelineRasterizationStateCreateInfo rs = create_info.state.rs;
+		VkPipelineRasterizationProvokingVertexStateCreateInfoEXT provoking_vertex_state{};
+		if (flags & USE_LAST_PROVOKING_VERTEX)
+		{
+			ensure(m_device->get_provoking_vertex_last_support());
+			provoking_vertex_state.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT;
+			provoking_vertex_state.pNext = rs.pNext;
+			provoking_vertex_state.provokingVertexMode = VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
+			rs.pNext = &provoking_vertex_state;
+		}
+
 		VkGraphicsPipelineCreateInfo info = {};
 		info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
 		info.flags = recompiler_feedback::flags(create_info.renderpass_key, create_info.state.cs.attachmentCount,
 			m_device->get_framebuffer_loops_support());
 		info.pVertexInputState = &vi;
 		info.pInputAssemblyState = &create_info.state.ia;
-		info.pRasterizationState = &create_info.state.rs;
+		info.pRasterizationState = &rs;
 		info.pColorBlendState = &cs;
 		info.pMultisampleState = pmss;
 		info.pViewportState = &vp;
@@ -252,9 +272,9 @@ namespace vk
 		return {};
 	}
 
-	static int select_runtime_workers(int num_worker_threads)
+	int decay_num_worker_threads(int num_worker_threads)
 	{
-		if (num_worker_threads == 0)
+		if (num_worker_threads <= 0)
 		{
 			// Select a conservative but modern default for async pipeline compilation.
 			// Older heuristics topped out too early on high-core CPUs and left large
@@ -293,58 +313,69 @@ namespace vk
 		return num_worker_threads;
 	}
 
-	void initialize_pipe_compiler(int num_worker_threads)
+	void initialize_pipe_compiler(int num_worker_threads, VkPipelineCache pipe_cache)
 	{
-		const bool auto_budget = num_worker_threads == 0;
-		if (auto_budget)
-			num_worker_threads = std::clamp(static_cast<int>(utils::get_thread_count()), 1, 16);
+		num_worker_threads = decay_num_worker_threads(num_worker_threads);
+
 		ensure(num_worker_threads >= 1);
 		ensure(g_render_device); // "Cannot initialize pipe compiler before creating a logical device"
 
-		// Share one Vulkan cache across inline and background pipeline compilation.
-		ensure(!g_pipeline_cache);
-		const VkPipelineCacheCreateInfo cache_info{ VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
-		const VkDevice device = *g_render_device;
-		if (vkCreatePipelineCache(device, &cache_info, nullptr, &g_pipeline_cache) == VK_SUCCESS)
+		// Create the shared pipeline cache
+		if (!pipe_cache)
 		{
-			g_pipeline_cache_device = device;
-			rsx_log.notice("RECOMPILER_VULKAN_PIPELINE_CACHE: shared cache enabled");
+			VkPipelineCacheCreateInfo drv_cache_info{ VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
+			vkCreatePipelineCache(*g_render_device, &drv_cache_info, nullptr, &g_pipeline_cache);
 		}
 		else
 		{
-			g_pipeline_cache = VK_NULL_HANDLE;
-			rsx_log.warning("RECOMPILER_VULKAN_PIPELINE_CACHE: cache unavailable");
+			g_pipeline_cache = pipe_cache;
 		}
 
 		// Create the thread pool
 		g_pipe_compilers = std::make_unique<named_thread_group<pipe_compiler>>("RSX.W", num_worker_threads);
-		g_num_pipe_compilers.store(num_worker_threads);
-		rsx_log.notice("RECOMPILER_VULKAN_WORKERS: startup=%d auto=%u", num_worker_threads, static_cast<unsigned>(auto_budget));
+		g_num_pipe_compilers = num_worker_threads;
 
 		// Initialize the workers. At least one inline compiler shall exist (doesn't actually run)
 		for (pipe_compiler& compiler : *g_pipe_compilers.get())
 		{
-			compiler.initialize(g_render_device);
+			compiler.initialize(g_render_device, g_pipeline_cache);
 		}
 	}
 
-	void finish_recompiler_pipeline_preload()
+	void resize_pipe_compiler(int num_worker_threads)
 	{
-		const int previous = g_num_pipe_compilers.load();
-		const int active = std::min(previous, select_runtime_workers(0));
-		// Queued work can still finish on every existing worker.
-		g_num_pipe_compilers.store(active);
-		rsx_log.notice("RECOMPILER_VULKAN_WORKERS: gameplay=%d startup=%d", active, previous);
+		num_worker_threads = decay_num_worker_threads(num_worker_threads);
+		if (static_cast<u32>(num_worker_threads) <= g_pipe_compilers->size())
+		{
+			// Just lie about how many compilers we have
+			g_num_pipe_compilers = num_worker_threads;
+			return;
+		}
+
+		// We need a bigger thread pool. Very unlikely but provided for correctness.
+		g_pipe_compilers.reset();
+		g_num_pipe_compilers = 0;
+
+		initialize_pipe_compiler(num_worker_threads, g_pipeline_cache);
 	}
 
 	void destroy_pipe_compiler()
 	{
+		if (g_pipe_compilers)
+		{
+			// Abort all workers first, otherwise each worker is only aborted when it is joined, while the others keep compiling.
+			for (auto& thread : *g_pipe_compilers)
+			{
+				thread = thread_state::aborting;
+			}
+		}
+
 		g_pipe_compilers.reset();
+
 		if (g_pipeline_cache)
 		{
-			vkDestroyPipelineCache(g_pipeline_cache_device, g_pipeline_cache, nullptr);
+			vkDestroyPipelineCache(*g_render_device, g_pipeline_cache, nullptr);
 			g_pipeline_cache = VK_NULL_HANDLE;
-			g_pipeline_cache_device = VK_NULL_HANDLE;
 		}
 	}
 

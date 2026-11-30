@@ -9,7 +9,7 @@
 template <>
 void fmt_class_string<QString>::format(std::string& out, u64 arg)
 {
- 	out += get_object(arg).toStdString();
+	out += get_object(arg).toStdString();
 }
 
 extern void qt_events_aware_op(int repeat_duration_ms, std::function<bool()> wrapped_op)

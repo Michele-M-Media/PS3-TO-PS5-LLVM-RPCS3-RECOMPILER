@@ -88,7 +88,7 @@ Pipeline canonical(Pipeline pipe, bool enabled)
 }
 
 template <typename Pipeline>
-void apply(VkCommandBuffer buffer, const Pipeline& original)
+void apply(VkCommandBuffer buffer, const Pipeline& original, VkColorComponentFlags shader_mask = ~VkColorComponentFlags{0})
 {
     if (!draw_commands || !eligible(original))
         return;
@@ -106,6 +106,7 @@ void apply(VkCommandBuffer buffer, const Pipeline& original)
     };
     draw_commands.blend(buffer, 0, 1, &blend.blendEnable);
     draw_commands.equation(buffer, 0, 1, &equation);
-    draw_commands.mask(buffer, 0, 1, &blend.colorWriteMask);
+    const VkColorComponentFlags write_mask = blend.colorWriteMask & shader_mask;
+    draw_commands.mask(buffer, 0, 1, &write_mask);
 }
 }

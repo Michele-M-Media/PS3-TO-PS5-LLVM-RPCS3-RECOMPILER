@@ -6,16 +6,22 @@
 #include "VKHelpers.h"
 #include "VKRenderPass.h"
 
-#include "../Overlays/Shaders/shader_loading_dialog.h"
-#include "../Program/GLSLCommon.h"
-#include "../Program/ShaderInterpreter.h"
-#include "../rsx_methods.h"
+#include "Emu/RSX/Overlays/Shaders/shader_loading_dialog.h"
+#include "Emu/RSX/Program/GLSLCommon.h"
+#include "Emu/RSX/Program/ShaderInterpreter.h"
+#include "Emu/RSX/rsx_methods.h"
+#include "Emu/localized_string.h"
+#include "Emu/RSX/Core/RSXContext.h"
 
 #include "Utilities/Thread.h"
 #include <thread>
 #include <unordered_map>
 #include "rpcs3_shader_preload_catalog.h"
 #include "recompiler_shader_warmup_native.h"
+#include "recompiler_startup_preload.h"
+#ifdef RPCS3_TITLE_SHADER_SEED
+#include "recompiler_title_shader_seed.h"
+#endif
 #include "recompiler_dynamic_pipeline.h"
 
 namespace vk
@@ -28,7 +34,6 @@ namespace vk
 	{
 		vk::pipeline_props m_properties{};
 		VkDevice m_device = VK_NULL_HANDLE;
-		VkPipelineCache m_pipeline_cache = VK_NULL_HANDLE;
 		VkShaderModule m_vs = VK_NULL_HANDLE;
 		VkShaderModule m_fs = VK_NULL_HANDLE;
 		bool m_fast_compile;
@@ -58,12 +63,10 @@ namespace vk
 		async_pipe_compiler_context(
 			const vk::pipeline_props& props,
 			VkDevice device,
-			VkPipelineCache pipeline_cache,
 			VkShaderModule vs,
 			VkShaderModule fs, bool fast_compile)
 			: m_properties(props)
 			, m_device(device)
-			, m_pipeline_cache(pipeline_cache)
 			, m_vs(vs)
 			, m_fs(fs)
 			, m_fast_compile(fast_compile)
@@ -309,6 +312,7 @@ namespace vk
 		{
 			.domain = ::glsl::program_domain::glsl_fragment_program,
 			.require_lit_emulation = true,
+			.ROP_channel_remap = !!(compiler_options & COMPILER_OPT_ENABLE_ROP_REMAP),
 		};
 
 		u32 len;
@@ -477,12 +481,10 @@ namespace vk
 		return vk_prog;
 	}
 
-	void shader_interpreter::init(const vk::render_device& dev)
+	void shader_interpreter::init(rsx::context* ctx, const vk::render_device& dev)
 	{
+		m_ctx = ctx;
 		m_device = dev;
-
-		VkPipelineCacheCreateInfo drv_cache_info{ VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
-		vkCreatePipelineCache(m_device, &drv_cache_info, nullptr, &m_driver_pipeline_cache);
 	}
 
 	void shader_interpreter::destroy()
@@ -491,24 +493,39 @@ namespace vk
 		m_program_cache.clear();
 		m_vs_shader_cache.clear();
 		m_fs_shader_cache.clear();
-
-		if (m_driver_pipeline_cache)
-		{
-			vkDestroyPipelineCache(m_device, m_driver_pipeline_cache, nullptr);
-			m_driver_pipeline_cache = VK_NULL_HANDLE;
-		}
 	}
 
 	std::shared_ptr<glsl::program> shader_interpreter::link(const vk::pipeline_props& properties, u64 compiler_opt, bool async, async_build_fn_callback async_callback, bool fast_compile)
 	{
 		const auto start = std::chrono::steady_clock::now();
+#ifdef RPCS3_PS5
+		static thread_local u32 trace_count = 0;
+		const bool trace = trace_count < 2;
+		if (trace)
+		{
+			++trace_count;
+			rsx_log.notice("RSX_SHADER_START: vertex begin options=0x%llx", compiler_opt);
+		}
+#endif
 		auto vs = build_vs(compiler_opt);
+#ifdef RPCS3_PS5
+		if (trace)
+			rsx_log.notice("RSX_SHADER_START: vertex ready, fragment begin options=0x%llx", compiler_opt);
+#endif
 		auto fs = build_fs(compiler_opt);
+#ifdef RPCS3_PS5
+		if (trace)
+			rsx_log.notice("RSX_SHADER_START: fragment ready, pipeline submit options=0x%llx", compiler_opt);
+#endif
 		const auto modules_ready = std::chrono::steady_clock::now();
 
-		async_pipe_compiler_context context{ properties, m_device, m_driver_pipeline_cache, vs->shader.get_handle(), fs->shader.get_handle(), fast_compile };
+		async_pipe_compiler_context context{ properties, m_device, vs->shader.get_handle(), fs->shader.get_handle(), fast_compile };
 		auto create_graphics_info_fn = [=]() mutable
 		{
+#ifdef RPCS3_PS5
+			if (trace)
+				rsx_log.notice("RSX_SHADER_START: pipeline begin options=0x%llx", compiler_opt);
+#endif
 			return context.compile();
 		};
 
@@ -537,6 +554,10 @@ namespace vk
 			{
 				async_callback(result);
 			}
+#ifdef RPCS3_PS5
+			if (trace)
+				rsx_log.notice("RSX_SHADER_START: pipeline published options=0x%llx", compiler_opt);
+#endif
 		};
 
 		vk::pipe_compiler::op_flags flags = vk::pipe_compiler::SEPARATE_SHADER_OBJECTS;
@@ -592,9 +613,9 @@ namespace vk
 		key.compiler_opt = 0;
 		key.properties = properties;
 
-		if (rsx::method_registers.alpha_test_enabled()) [[unlikely]]
+		if (fp_ctrl & RSX_SHADER_CONTROL_ALPHA_TEST) [[unlikely]]
 		{
-			switch (rsx::method_registers.alpha_func())
+			switch (m_ctx->draw_state.fragment_env.alpha_func)
 			{
 			case rsx::comparison_function::always:
 				break;
@@ -624,10 +645,11 @@ namespace vk
 		if (fp_ctrl & CELL_GCM_SHADER_CONTROL_DEPTH_EXPORT) key.compiler_opt |= COMPILER_OPT_ENABLE_DEPTH_EXPORT;
 		if (fp_ctrl & CELL_GCM_SHADER_CONTROL_32_BITS_EXPORTS) key.compiler_opt |= COMPILER_OPT_ENABLE_F32_EXPORT;
 		if (fp_ctrl & RSX_SHADER_CONTROL_USES_KIL) key.compiler_opt |= COMPILER_OPT_ENABLE_KIL;
+		if (fp_ctrl & RSX_SHADER_CONTROL_ROP_OUTPUT_REMAP) key.compiler_opt |= COMPILER_OPT_ENABLE_ROP_REMAP;
 		if (fp_metadata.referenced_textures_mask) key.compiler_opt |= COMPILER_OPT_ENABLE_TEXTURES;
 		if (fp_metadata.has_branch_instructions) key.compiler_opt |= COMPILER_OPT_ENABLE_FLOW_CTRL;
 		if (fp_metadata.has_pack_instructions) key.compiler_opt |= COMPILER_OPT_ENABLE_PACKING;
-		if (rsx::method_registers.polygon_stipple_enabled()) key.compiler_opt |= COMPILER_OPT_ENABLE_STIPPLING;
+		if (fp_ctrl & RSX_SHADER_CONTROL_POLYGON_STIPPLE) key.compiler_opt |= COMPILER_OPT_ENABLE_STIPPLING;
 		if (vp_ctrl & RSX_SHADER_CONTROL_INSTANCED_CONSTANTS) key.compiler_opt |= COMPILER_OPT_ENABLE_INSTANCING;
 		if (vp_metadata.referenced_textures_mask) key.compiler_opt |= COMPILER_OPT_ENABLE_VTX_TEXTURES;
 
@@ -765,7 +787,10 @@ namespace vk
 
 	void shader_interpreter::preload(rsx::shader_loading_dialog* dlg)
 	{
-		dlg->create("Precompiling interpreter variants.\nPlease wait...", "Shader Compilation");
+		if (dlg)
+		{
+			dlg->create(get_localized_string(localized_string_id::RSX_OVERLAYS_COMPILING_SHADERS), get_localized_string(localized_string_id::RSX_OVERLAYS_COMPILING_SHADERS_TITLE));
+		}
 
 		auto pdev = vk::get_current_renderer();
 		const auto features = [pdev](VkFormat format)
@@ -778,6 +803,14 @@ namespace vk
 		auto catalog = shader_preload_catalog::enumerate(depth_format,
 			std::min(limits.maxColorAttachments, limits.maxFragmentOutputAttachments), features);
 		const auto standard_count = ::size32(catalog);
+		const auto first_color = catalog.empty() ? VK_FORMAT_UNDEFINED : catalog.front().color;
+#ifdef RPCS3_PS5
+		if (!recompiler_shader_warmup::preload_generic_presets(true, g_cfg.video.shadermode == shader_mode::async_with_interpreter))
+		{
+			rsx_log.notice("RSX_SHADER_START: preloading recorded states; new states compile on first use");
+			catalog.clear();
+		}
+#endif
 		// Keep the older core's single-target color-only blend preset.
 		if (!catalog.empty() && catalog.front().color == VK_FORMAT_B8G8R8A8_UNORM &&
 			(features(VK_FORMAT_B8G8R8A8_UNORM) & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT))
@@ -787,9 +820,19 @@ namespace vk
 
 		const bool dynamic_pipeline = recompiler_dynamic::draw_commands.device == m_device &&
 			static_cast<bool>(recompiler_dynamic::draw_commands);
+		VkPhysicalDeviceFeatures device_features{};
+		vkGetPhysicalDeviceFeatures(pdev->gpu(), &device_features);
+		const bool sample_shading = g_cfg.video.antialiasing_level != msaa_level::none &&
+			device_features.sampleRateShading;
 		std::vector<vk::pipeline_props> pipe_properties;
 		for (const auto& preset : catalog)
 		{
+#ifdef RPCS3_PS5
+			// Use the same format boundary as upstream's hold-to-skip prompt.
+			if (preset.color != first_color)
+				continue;
+#endif
+
 			vk::pipeline_props props{};
 			props.state.set_attachment_count(preset.color_count);
 			props.state.enable_cull_face(VK_CULL_MODE_BACK_BIT);
@@ -799,6 +842,8 @@ namespace vk
 			props.state.enable_depth_bias(true);
 			props.state.enable_depth_clamp(true);
 			props.state.enable_depth_bounds_test(pdev->get_depth_bounds_support());
+			if (sample_shading)
+				props.state.set_multisample_shading_rate(1.f);
 			if (preset.depth != VK_FORMAT_UNDEFINED)
 			{
 				props.state.enable_depth_test(VK_COMPARE_OP_LESS);
@@ -807,12 +852,11 @@ namespace vk
 			if (preset.blend)
 			{
 				props.state.enable_blend(0,
-					VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
-					VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+					VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_SRC_ALPHA,
+					VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
 					VK_BLEND_OP_ADD, VK_BLEND_OP_ADD);
 			}
-			const auto single = vk::get_renderpass_key(preset.color, preset.depth);
-			props.renderpass_key = shader_preload_catalog::expand_color_targets(single, preset.color_count);
+			props.renderpass_key = vk::get_renderpass_key(preset.color, preset.depth, preset.color_count);
 			props = recompiler_dynamic::canonical(props, dynamic_pipeline);
 			if (std::find(pipe_properties.begin(), pipe_properties.end(), props) == pipe_properties.end())
 				pipe_properties.push_back(props);
@@ -838,9 +882,20 @@ namespace vk
 		}
 
 		const u32 limit1 = ::size32(base_options) * ::size32(pipe_properties);
+#ifndef RPCS3_PS5
+		const u32 first_color_jobs = ::size32(base_options) * static_cast<u32>(std::count_if(
+			pipe_properties.begin(), pipe_properties.end(), [first_color](const vk::pipeline_props& props)
+			{
+				return (props.renderpass_key & 0xff) == static_cast<u64>(first_color);
+			}));
+		bool skip_enabled = false;
+#endif
 		const u32 limit2 = ::size32(variants.pipelines) * ::size32(pipe_properties);
-		dlg->set_limit(0, limit1);
-		dlg->set_limit(1, limit2);
+		if (dlg && limit1)
+		{
+			dlg->set_limit(0, limit1);
+			dlg->set_limit(1, limit2);
+		}
 		rsx_log.notice("RPCS3_SHADER_PRESETS: formats=%u upstream_presets=%u effective_presets=%u options=%u jobs=%u",
 			static_cast<u32>(std::size(shader_preload_catalog::source_formats)), standard_count,
 			::size32(pipe_properties), ::size32(base_options), limit1);
@@ -848,14 +903,24 @@ namespace vk
 		auto completed = std::make_shared<atomic_t<u32>>(0);
 		const auto wait_for = [&](u32 expected)
 		{
-			while (completed->load() < expected && thread_ctrl::state() != thread_state::aborting)
+			while (completed->load() < expected && thread_ctrl::state() != thread_state::aborting && (!dlg || !dlg->skip_requested()))
 			{
 				std::this_thread::sleep_for(16ms);
+				if (!dlg)
+					continue;
 				const u32 count = completed->load();
-				dlg->update_msg(0, fmt::format("Building base variant %u of %u...", count, limit1));
+				dlg->update_msg(0, get_localized_string(localized_string_id::RSX_OVERLAYS_COMPILING_SHADERS_VULKAN,
+					"%u %s %u", count, get_localized_string(localized_string_id::PROGRESS_DIALOG_OF), limit1));
 				dlg->set_value(0, count);
+#ifndef RPCS3_PS5
+				if (!skip_enabled && first_color_jobs && count >= first_color_jobs)
+				{
+					dlg->enable_hold_to_skip();
+					skip_enabled = true;
+				}
+#endif
 			}
-			return thread_ctrl::state() != thread_state::aborting;
+			return thread_ctrl::state() != thread_state::aborting && (!dlg || !dlg->skip_requested());
 		};
 
 		// Backpressure for the worker queue on the console. Each callback publishes
@@ -880,12 +945,28 @@ namespace vk
 		}
 		if (!wait_for(queued))
 			return;
-		dlg->set_value(0, limit1);
-		dlg->set_value(1, limit2);
-		dlg->refresh();
-		rsx_log.notice("RPCS3_SHADER_PRESETS_READY: completed=%u", completed->load());
+		if (dlg && limit1)
+		{
+			dlg->set_value(0, limit1);
+			dlg->set_value(1, limit2);
+			dlg->refresh();
+		}
+		if (limit1)
+			rsx_log.notice("RPCS3_SHADER_PRESETS_READY: completed=%u", completed->load());
+#ifdef RPCS3_PS5
+		rsx_log.notice("RECOMPILER_SHADER_STARTUP: first_color=%u base_jobs=%u", static_cast<u32>(first_color), queued);
+#endif
 
 		title_warmup.open(*pdev);
+#ifdef RPCS3_TITLE_SHADER_SEED
+		if (!title_warmup.path.empty() && Emu.GetTitleID() == recompiler_title_shader_seed::title)
+		{
+			const auto added = recompiler_shader_warmup::append_v1_seed(title_warmup.records,
+				title_warmup.device_profile, std::as_bytes(std::span(recompiler_title_shader_seed::bytes)),
+				[&](const recompiler_warmup::record& item) { return recompiler_warmup::valid_record(item, *pdev); });
+			rsx_log.notice("RSX_SHADER_START: validated %u additional recorded states", static_cast<u32>(added));
+		}
+#endif
 		auto preload = title_warmup.records;
 		unsigned paired = 0;
 		if (pdev->get_framebuffer_loops_support())
@@ -918,10 +999,6 @@ namespace vk
 		if (!title_warmup.begin_preload())
 			return;
 
-		dlg->set_limit(1, total);
-		dlg->set_value(1, 0);
-		dlg->update_msg(1, "Precompiling known shader variants...");
-		dlg->refresh();
 		struct warmup_job
 		{
 			pipeline_key key;
@@ -972,15 +1049,24 @@ namespace vk
 		}
 
 		const u32 jobs_total = ::size32(jobs);
-		dlg->set_limit(1, jobs_total);
+		if (dlg && jobs_total)
+		{
+			dlg->set_limit(1, jobs_total);
+			dlg->set_value(1, 0);
+			dlg->update_msg(1, "Precompiling known shader variants...");
+			dlg->refresh();
+		}
 		auto prepared = std::make_shared<atomic_t<u32>>(0);
 		const auto wait_for_warmup = [&](u32 target)
 		{
 			while (prepared->load() < target && !Emu.IsStopped() && thread_ctrl::state() != thread_state::aborting)
 			{
 				std::this_thread::sleep_for(16ms);
-				dlg->set_value(1, prepared->load());
-				dlg->refresh();
+				if (dlg)
+				{
+					dlg->set_value(1, prepared->load());
+					dlg->refresh();
+				}
 			}
 			return !Emu.IsStopped() && thread_ctrl::state() != thread_state::aborting;
 		};
@@ -1010,7 +1096,10 @@ namespace vk
 		title_warmup.end_preload();
 		if (!finished)
 			return;
-		dlg->set_value(1, jobs_total);
+		if (dlg && jobs_total)
+		{
+			dlg->set_value(1, jobs_total);
+		}
 		{
 			reader_lock read_lock(m_program_cache_lock);
 			for (const auto& job : jobs)

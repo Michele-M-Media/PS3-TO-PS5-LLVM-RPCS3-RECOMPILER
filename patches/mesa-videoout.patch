@@ -1,18 +1,302 @@
+diff --git a/src/amd/vulkan/radv_query.c b/src/amd/vulkan/radv_query.c
+index b75ab82f6cabff285c13bb7036c63c0feaa536ef..a3566023d1a06c2cb91214fc04d7ed0321968ade 100644
+--- a/src/amd/vulkan/radv_query.c
++++ b/src/amd/vulkan/radv_query.c
+@@ -16,6 +16,7 @@
+ #include "nir/nir_builder.h"
+ #include "nir/radv_meta_nir.h"
+ #include "tools/radv_rmv.h"
++#include "util/bitscan.h"
+ #include "util/u_atomic.h"
+ #include "vulkan/vulkan_core.h"
+ #include "ac_cmdbuf_video.h"
+@@ -2194,6 +2195,50 @@ radv_get_rel_timeout_for_query(VkQueryType type)
+    }
+ }
+ 
++#ifdef RADV_PS5
++static _Thread_local bool ps5_profile_occlusion_poll;
++static _Thread_local uint64_t ps5_occlusion_pending_ns;
++static _Thread_local uint64_t ps5_occlusion_blocked_slots;
++static _Thread_local unsigned ps5_occlusion_poll_source;
++static _Thread_local uint64_t ps5_occlusion_wait_by_source[4];
++
++void radv_ps5_read_occlusion_poll(bool enable, uint64_t *pending_ns, uint64_t *blocked_slots);
++unsigned radv_ps5_set_occlusion_poll_source(unsigned source);
++void radv_ps5_read_occlusion_poll_sources(uint64_t *pending_ns);
++uint64_t radv_ps5_current_occlusion_pending_ns(void);
++
++uint64_t
++radv_ps5_current_occlusion_pending_ns(void)
++{
++   return ps5_occlusion_pending_ns;
++}
++
++unsigned
++radv_ps5_set_occlusion_poll_source(unsigned source)
++{
++   const unsigned previous = ps5_occlusion_poll_source;
++   ps5_occlusion_poll_source = source < 4 ? source : 0;
++   return previous;
++}
++
++void
++radv_ps5_read_occlusion_poll_sources(uint64_t *pending_ns)
++{
++   memcpy(pending_ns, ps5_occlusion_wait_by_source, sizeof(ps5_occlusion_wait_by_source));
++   memset(ps5_occlusion_wait_by_source, 0, sizeof(ps5_occlusion_wait_by_source));
++}
++
++void
++radv_ps5_read_occlusion_poll(bool enable, uint64_t *pending_ns, uint64_t *blocked_slots)
++{
++   *pending_ns = ps5_occlusion_pending_ns;
++   *blocked_slots = ps5_occlusion_blocked_slots;
++   ps5_occlusion_pending_ns = 0;
++   ps5_occlusion_blocked_slots = 0;
++   ps5_profile_occlusion_poll = enable;
++}
++#endif
++
+ VKAPI_ATTR VkResult VKAPI_CALL
+ radv_GetQueryPoolResults(VkDevice _device, VkQueryPool queryPool, uint32_t firstQuery, uint32_t queryCount,
+                          size_t dataSize, void *pData, VkDeviceSize stride, VkQueryResultFlags flags)
+@@ -2213,7 +2258,9 @@ radv_GetQueryPoolResults(VkDevice _device, VkQueryPool queryPool, uint32_t first
+       char *src = pool->ptr + query * pool->stride;
+       uint32_t available;
+       bool timed_out = false;
+-      uint64_t atimeout = os_time_get_absolute_timeout(radv_get_rel_timeout_for_query(pool->vk.query_type));
++      uint64_t atimeout = 0;
++      if (pool->vk.query_type != VK_QUERY_TYPE_OCCLUSION)
++         atimeout = os_time_get_absolute_timeout(radv_get_rel_timeout_for_query(pool->vk.query_type));
+ 
+       switch (pool->vk.query_type) {
+       case VK_QUERY_TYPE_TIMESTAMP:
+@@ -2249,29 +2296,62 @@ radv_GetQueryPoolResults(VkDevice _device, VkQueryPool queryPool, uint32_t first
+       }
+       case VK_QUERY_TYPE_OCCLUSION: {
+          p_atomic_uint64_t const *src64 = (p_atomic_uint64_t const *)src;
+-         uint32_t db_count = pdev->info.max_render_backends;
+-         uint64_t enabled_rb_mask = pdev->info.enabled_rb_mask;
++         uint64_t enabled_rb_mask = pdev->info.enabled_rb_mask & BITFIELD64_MASK(pdev->info.max_render_backends);
+          uint64_t sample_count = 0;
+          available = 1;
++#ifdef RADV_PS5
++         bool waited = false;
++#endif
+ 
+-         for (int i = 0; i < db_count; ++i) {
+-            uint64_t start, end;
+-
+-            if (!(enabled_rb_mask & (1ull << i)))
+-               continue;
+-
+-            do {
+-               start = p_atomic_read(&src64[2 * i].value);
+-               end = p_atomic_read(&src64[2 * i + 1].value);
+-            } while ((!(start & (1ull << 63)) || !(end & (1ull << 63))) && (flags & VK_QUERY_RESULT_WAIT_BIT) &&
+-                     !(timed_out = (atimeout < os_time_get_nano())));
++         while (enabled_rb_mask) {
++            const unsigned i = u_bit_scan64(&enabled_rb_mask);
++            const uint64_t ready_bit = 1ull << 63;
++            uint64_t start = p_atomic_read(&src64[2 * i].value);
++            uint64_t end = p_atomic_read(&src64[2 * i + 1].value);
++
++            if (!(start & end & ready_bit) && (flags & VK_QUERY_RESULT_WAIT_BIT)) {
++#ifdef RADV_PS5
++               const bool profile_wait = ps5_profile_occlusion_poll;
++               const uint64_t wait_start = profile_wait ? os_time_get_nano() : 0;
++               waited |= profile_wait;
++#endif
++               if (!atimeout)
++                  atimeout = os_time_get_absolute_timeout(radv_get_rel_timeout_for_query(pool->vk.query_type));
++
++               /* A clock read can call into the OS. Poll the result on every
++                * iteration, and amortize timeout checks over bounded bursts.
++                */
++               unsigned polls = 0;
++               do {
++                  if ((polls++ & 31) == 0 && (timed_out = (atimeout < os_time_get_nano())))
++                     break;
++#if defined(RADV_PS5) && DETECT_ARCH_X86_64
++                  __builtin_ia32_pause();
++#endif
++                  start = p_atomic_read(&src64[2 * i].value);
++                  end = p_atomic_read(&src64[2 * i + 1].value);
++               } while (!(start & end & ready_bit));
++#ifdef RADV_PS5
++               if (profile_wait) {
++                  const uint64_t pending_ns = os_time_get_nano() - wait_start;
++                  ps5_occlusion_pending_ns += pending_ns;
++                  ps5_occlusion_wait_by_source[ps5_occlusion_poll_source] += pending_ns;
++               }
++#endif
++            }
+ 
+-            if (!(start & (1ull << 63)) || !(end & (1ull << 63)))
++            if (!(start & end & ready_bit)) {
+                available = 0;
+-            else {
++               if (timed_out)
++                  break;
++            } else {
+                sample_count += end - start;
+             }
+          }
++#ifdef RADV_PS5
++         if (waited)
++            ++ps5_occlusion_blocked_slots;
++#endif
+ 
+          if (timed_out)
+             result = VK_ERROR_DEVICE_LOST;
 diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+index 3251c09c6641341ff914113321af446cfb8496c2..636c938b5cd24ef5c595eb5ebcbebb2d8e8a2c24 100644
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
-@@ -15,6 +15,10 @@
+@@ -15,6 +15,141 @@
  #include "util/u_atomic.h"
  #include "util/u_math.h"
  #include "sid.h"
 +#include "submit-dispatch.h"
 +
 +bool radv_ps5_async_submit_failed(void);
++bool radv_ps5_transfers_use_graphics_ring(void);
++
++bool
++radv_ps5_transfers_use_graphics_ring(void)
++{
++   /* Both advertised queue families submit to AMD_IP_GFX on this winsys. */
++   return radv_ps5_platform_runs_gpu();
++}
++
 +static bool radv_ps5_drain_native_dispatch(void);
++/* The PS5 winsys has one process-wide graphics queue and native submitter.
++ * A GPU marker can become visible before the native submit call returns. */
++static uint64_t radv_ps5_native_returned_seq;
++static uint64_t radv_ps5_native_async_until_ns;
++
++#define RADV_PS5_SLOW_NATIVE_NS UINT64_C(8000000)
++#define RADV_PS5_ASYNC_HOLD_NS UINT64_C(250000000)
++
++static _Thread_local bool radv_ps5_urgent_report;
++static uint64_t radv_ps5_report_batches;
++static uint64_t radv_ps5_report_direct;
++static uint64_t radv_ps5_report_worker_started;
++static uint64_t radv_ps5_report_worker_delay_ns;
++
++bool radv_ps5_set_urgent_report_submit(bool urgent);
++void radv_ps5_read_report_submit_stats(uint64_t stats[4]);
++
++bool
++radv_ps5_set_urgent_report_submit(bool urgent)
++{
++   const bool previous = radv_ps5_urgent_report;
++   radv_ps5_urgent_report = urgent;
++   return previous;
++}
++
++void
++radv_ps5_read_report_submit_stats(uint64_t stats[4])
++{
++   stats[0] = p_atomic_read(&radv_ps5_report_batches);
++   stats[1] = p_atomic_read(&radv_ps5_report_direct);
++   stats[2] = p_atomic_read(&radv_ps5_report_worker_started);
++   stats[3] = p_atomic_read(&radv_ps5_report_worker_delay_ns);
++}
++
++static bool
++radv_ps5_should_dispatch(uint64_t submitted, uint64_t completed, uint64_t returned, uint64_t hold_until, uint64_t now,
++                         unsigned parts, bool urgent_report)
++{
++   /* A falling GPU backlog can leave a native call in progress. Keep the
++    * following single-part work on that same worker. After a slow native
++    * call, keep using the worker briefly even when the backlog reaches zero. */
++   if (parts != 1)
++      return false;
++   if (submitted > returned || now < hold_until)
++      return true;
++   const uint64_t backlog = submitted >= completed ? submitted - completed : 0;
++   /* A caller waiting for an exact query has no rendering work to overlap.
++    * Avoid the worker hop at modest backlog once earlier calls have returned. */
++   return backlog >= 2 && (!urgent_report || backlog > 2);
++}
++
++static simple_mtx_t radv_ps5_native_sample_lock = SIMPLE_MTX_INITIALIZER;
++static struct radv_ps5_native_sample {
++   uint64_t seq, end_ns, total_ns, flush_ns, agc_ns;
++   uint64_t gpu_before, gpu_after;
++   uint32_t words;
++} radv_ps5_native_sample;
++
++static void
++radv_ps5_record_native_sample(struct radv_ps5_queue *queue, uint64_t seq, uint32_t words, uint64_t gpu_before,
++                              uint64_t started, uint64_t done, const uint64_t before[2])
++{
++   const uint64_t total = done - started;
++   if (total < RADV_PS5_SLOW_NATIVE_NS)
++      return;
++
++   uint64_t after[2];
++   radv_ps5_sample_submit_times(after);
++   const uint64_t gpu_after = radv_ps5_queue_poll(queue);
++   p_atomic_set(&radv_ps5_native_async_until_ns, done + RADV_PS5_ASYNC_HOLD_NS);
++   simple_mtx_lock(&radv_ps5_native_sample_lock);
++   radv_ps5_native_sample = (struct radv_ps5_native_sample){
++      seq, done, total, after[0] - before[0], after[1] - before[1], gpu_before, gpu_after, words,
++   };
++   simple_mtx_unlock(&radv_ps5_native_sample_lock);
++}
++
++struct radv_ps5_queue_profile {
++   uint64_t wait_ns, lock_ns, tess_ns, plan_ns, dispatch_ns, claim_ns, copy_ns, native_ns;
++   uint32_t words;
++   unsigned parts;
++   bool dispatched;
++   bool valid;
++};
++
++static _Thread_local bool radv_ps5_profile_enabled;
++static _Thread_local struct radv_ps5_queue_profile radv_ps5_profile;
++
++void radv_ps5_begin_submit_profile(void);
++bool radv_ps5_end_submit_profile(char *buffer, size_t size);
++
++void
++radv_ps5_begin_submit_profile(void)
++{
++   radv_ps5_profile_enabled = true;
++   radv_ps5_profile.valid = false;
++}
++
++bool
++radv_ps5_end_submit_profile(char *buffer, size_t size)
++{
++   radv_ps5_profile_enabled = false;
++   if (!size || !radv_ps5_profile.valid)
++      return false;
++   const struct radv_ps5_queue_profile *p = &radv_ps5_profile;
++   simple_mtx_lock(&radv_ps5_native_sample_lock);
++   const struct radv_ps5_native_sample sample = radv_ps5_native_sample;
++   simple_mtx_unlock(&radv_ps5_native_sample_lock);
++   const uint64_t sample_age = sample.seq ? os_time_get_nano() - sample.end_ns : 0;
++   snprintf(buffer, size,
++            "wait_us=%" PRIu64 " lock_us=%" PRIu64 " tess_us=%" PRIu64 " plan_us=%" PRIu64
++            " dispatch_us=%" PRIu64 " claim_us=%" PRIu64 " copy_us=%" PRIu64 " native_us=%" PRIu64
++            " words=%" PRIu32 " parts=%u async=%u prev_seq=%" PRIu64 " prev_age_us=%" PRIu64
++            " prev_native_us=%" PRIu64 " prev_flush_us=%" PRIu64 " prev_agc_us=%" PRIu64
++            " prev_words=%" PRIu32 " gpu_before=%" PRIu64 " gpu_after=%" PRIu64,
++            p->wait_ns / 1000, p->lock_ns / 1000, p->tess_ns / 1000, p->plan_ns / 1000,
++            p->dispatch_ns / 1000, p->claim_ns / 1000, p->copy_ns / 1000, p->native_ns / 1000,
++            p->words, p->parts, (unsigned)p->dispatched, sample.seq, sample_age / 1000,
++            sample.total_ns / 1000, sample.flush_ns / 1000, sample.agc_ns / 1000,
++            sample.words, sample.gpu_before, sample.gpu_after);
++   return true;
++}
  
  /* Command streams. The console faults a PM4 INDIRECT_BUFFER into title memory
   * (PS5_Vulkan B8), so nothing is chained: a stream's words stay in CPU memory,
-@@ -358,6 +362,10 @@
+@@ -358,6 +493,10 @@ radv_ps5_read_gpu_clock(void)
     const uint64_t va = (uint64_t)(uintptr_t)value;
  
     simple_mtx_lock(&queue->submit_lock);
@@ -23,7 +307,79 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5
     *value = UINT64_MAX;
     radv_ps5_cpu_flush((const void *)value, sizeof(*value));
     words[0] = PKT3(PKT3_RELEASE_MEM, 6, 0);
-@@ -530,6 +538,103 @@
+@@ -387,7 +526,9 @@ radv_ps5_read_gpu_clock(void)
+ static void
+ radv_ps5_queue_retire(struct radv_ps5_queue *queue)
+ {
+-   const uint64_t completed = radv_ps5_queue_poll(queue);
++   const uint64_t gpu_done = radv_ps5_queue_poll(queue);
++   const uint64_t native_done = p_atomic_read(&radv_ps5_native_returned_seq);
++   const uint64_t completed = MIN2(gpu_done, native_done);
+    while (queue->in_flight_count) {
+       struct radv_ps5_in_flight *const oldest = &queue->in_flight[queue->in_flight_first];
+       if (oldest->seq > completed)
+@@ -398,6 +539,14 @@ radv_ps5_queue_retire(struct radv_ps5_queue *queue)
+    }
+ }
+ 
++static bool
++radv_ps5_queue_wait_storage(struct radv_ps5_queue *queue, uint64_t seq)
++{
++   if (seq > p_atomic_read(&radv_ps5_native_returned_seq) && !radv_ps5_drain_native_dispatch())
++      return false;
++   return radv_ps5_queue_wait_seq(queue, seq, OS_TIMEOUT_INFINITE);
++}
++
+ /* Words for a submission of count words: a ring range the GPU no longer reads,
+  * or a buffer of its own for one too large for the ring. Called with the submit
+  * lock held; records the claim for seq. */
+@@ -407,15 +556,14 @@ radv_ps5_queue_claim(struct radv_ps5_queue *queue, uint32_t count, uint64_t seq)
+    radv_ps5_queue_retire(queue);
+    while (queue->in_flight_count == RADV_PS5_MAX_IN_FLIGHT) {
+       const uint64_t oldest = queue->in_flight[queue->in_flight_first].seq;
+-      if (!radv_ps5_queue_wait_seq(queue, oldest, OS_TIMEOUT_INFINITE))
++      if (!radv_ps5_queue_wait_storage(queue, oldest))
+          return NULL;
+       radv_ps5_queue_retire(queue);
+    }
+-   struct radv_ps5_in_flight *const claim =
+-      &queue->in_flight[(queue->in_flight_first + queue->in_flight_count) % RADV_PS5_MAX_IN_FLIGHT];
+-   *claim = (struct radv_ps5_in_flight){.seq = seq, .dedicated = {.physical = -1}};
+-
+    if (count > RADV_PS5_RING_WORDS / 2) {
++      struct radv_ps5_in_flight *const claim =
++         &queue->in_flight[(queue->in_flight_first + queue->in_flight_count) % RADV_PS5_MAX_IN_FLIGHT];
++      *claim = (struct radv_ps5_in_flight){.seq = seq, .dedicated = {.physical = -1}};
+       if (!radv_ps5_memory_alloc((uint64_t)count * 4, RADV_PS5_LARGE_BYTES, true, &claim->dedicated))
+          return NULL;
+       queue->in_flight_count++;
+@@ -427,20 +575,18 @@ radv_ps5_queue_claim(struct radv_ps5_queue *queue, uint32_t count, uint64_t seq)
+    if (start + count > RADV_PS5_RING_WORDS)
+       start = 0;
+    const uint32_t end = start + count;
+-   /* Wait for every earlier stream still in the range to be run. */
++   /* The last overlapping stream covers all earlier ones in queue order. */
++   uint64_t overlap = 0;
+    for (uint32_t i = 0; i < queue->in_flight_count; i++) {
+       const struct radv_ps5_in_flight *const record =
+          &queue->in_flight[(queue->in_flight_first + i) % RADV_PS5_MAX_IN_FLIGHT];
+       if (record->dedicated.cpu || record->end <= start || end <= record->start)
+          continue;
+-      if (!radv_ps5_queue_wait_seq(queue, record->seq, OS_TIMEOUT_INFINITE))
+-         return NULL;
++      overlap = record->seq;
+    }
++   if (overlap && !radv_ps5_queue_wait_storage(queue, overlap))
++      return NULL;
+    radv_ps5_queue_retire(queue);
+-   claim->start = start;
+-   claim->end = end;
+-   /* The claim is recorded after the retire, which may have moved the first
+-    * record; rebuild it in place at the end of the list. */
+    struct radv_ps5_in_flight *const slot =
+       &queue->in_flight[(queue->in_flight_first + queue->in_flight_count) % RADV_PS5_MAX_IN_FLIGHT];
+    *slot = (struct radv_ps5_in_flight){.seq = seq, .start = start, .end = end, .dedicated = {.physical = -1}};
+@@ -530,6 +676,116 @@ radv_ps5_note_submission(uint32_t words, uint64_t claim_ns, uint64_t copy_ns)
     radv_ps5_submit_window.window_start = now;
  }
  
@@ -34,10 +390,11 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5
 +   uint64_t seq;
 +   uint64_t claim_ns;
 +   uint64_t copy_ns;
++   uint64_t report_enqueued_ns;
 +};
 +
 +static struct submit_dispatch radv_ps5_dispatch;
-+static struct radv_ps5_native_batch radv_ps5_dispatch_batch;
++static struct radv_ps5_native_batch radv_ps5_dispatch_batches[RADV_PS5_DISPATCH_DEPTH];
 +static int radv_ps5_native_error;
 +static bool radv_ps5_dispatch_available;
 +static bool radv_ps5_dispatch_initialized;
@@ -51,9 +408,15 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5
 +static int
 +radv_ps5_run_native_batch(const struct radv_ps5_native_batch *batch, struct util_dynarray *starts)
 +{
++   if (batch->report_enqueued_ns) {
++      p_atomic_add(&radv_ps5_report_worker_delay_ns, os_time_get_nano() - batch->report_enqueued_ns);
++      p_atomic_inc(&radv_ps5_report_worker_started);
++   }
 +   struct radv_ps5_queue *queue = batch->queue;
-+   const uint64_t completed_before = starts ? p_atomic_read(&queue->completed_seq) : radv_ps5_queue_poll(queue);
++   const uint64_t completed_before = radv_ps5_queue_poll(queue);
 +   const unsigned parts = starts ? util_dynarray_num_elements(starts, uint32_t) : 1;
++   uint64_t before[2];
++   radv_ps5_sample_submit_times(before);
 +   const uint64_t started = os_time_get_nano();
 +   uint64_t part_start = started;
 +   uint64_t longest_part_ns = 0;
@@ -65,6 +428,10 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5
 +      const uint64_t part_end = os_time_get_nano();
 +      longest_part_ns = MAX2(longest_part_ns, part_end - part_start);
 +      part_start = part_end;
++   }
++   if (!submitted) {
++      radv_ps5_record_native_sample(queue, batch->seq, batch->count, completed_before, started, part_start, before);
++      p_atomic_set(&radv_ps5_native_returned_seq, batch->seq);
 +   }
 +   static uint64_t last_slow_report;
 +   if (part_start - started >= UINT64_C(16666667) && part_start - last_slow_report >= UINT64_C(250000000)) {
@@ -89,7 +456,8 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5
 +static void
 +radv_ps5_dispatch_execute(void *data)
 +{
-+   radv_ps5_run_native_batch(data, NULL);
++   if (!radv_ps5_async_submit_failed())
++      radv_ps5_run_native_batch(data, NULL);
 +}
 +
 +/* The caller holds the queue's submit lock. A synchronous or multipart
@@ -119,7 +487,8 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5
 +      // The native graphics queue and its submission worker are process-owned.
 +      if (radv_ps5_dispatch_available)
 +         thrd_detach(radv_ps5_dispatch.thread);
-+      fprintf(stderr, "RECOMPILER_VK_NATIVE_DISPATCH: active=%u slots=1\n", radv_ps5_dispatch_available);
++      fprintf(stderr, "RECOMPILER_VK_NATIVE_DISPATCH: active=%u slots=%u\n", radv_ps5_dispatch_available,
++              RADV_PS5_DISPATCH_DEPTH);
 +   }
 +   return radv_ps5_dispatch_available;
 +}
@@ -127,10 +496,20 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5
  static VkResult
  radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_submit_info *submit, uint32_t wait_count,
                     const struct vk_sync_wait *waits, uint32_t signal_count, const struct vk_sync_signal *signals)
-@@ -551,11 +656,18 @@
+@@ -545,17 +801,29 @@ radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_subm
+    }
+ 
+    /* Waits need only their signals submitted: this queue runs in order. */
++   const bool profile = radv_ps5_profile_enabled;
++   const uint64_t wait_start = profile ? os_time_get_nano() : 0;
+    uint64_t depends = 0;
+    VkResult result = radv_ps5_sync_wait_submitted(wait_count, waits, &depends);
+    if (result != VK_SUCCESS)
        return result;
  
++   const uint64_t lock_start = profile ? os_time_get_nano() : 0;
     simple_mtx_lock(&queue->submit_lock);
++   const uint64_t locked = profile ? os_time_get_nano() : 0;
 +   if (radv_ps5_async_submit_failed()) {
 +      simple_mtx_unlock(&queue->submit_lock);
 +      return VK_ERROR_DEVICE_LOST;
@@ -140,35 +519,66 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5
     if (ctx->tess_factor_ring_va && (ctx->tess_factor_ring_va != queue->tess_factor_ring_va ||
                                      ctx->tess_factor_ring_size != queue->tess_factor_ring_size)) {
 -      radv_ps5_queue_wait_seq(queue, queue->submitted_seq, OS_TIMEOUT_INFINITE);
-+      if (!radv_ps5_queue_wait_seq(queue, queue->submitted_seq, OS_TIMEOUT_INFINITE)) {
++      if (!radv_ps5_drain_native_dispatch() ||
++          !radv_ps5_queue_wait_seq(queue, queue->submitted_seq, OS_TIMEOUT_INFINITE)) {
 +         simple_mtx_unlock(&queue->submit_lock);
 +         return VK_ERROR_DEVICE_LOST;
 +      }
        const int set = radv_ps5_set_tess_factor_ring(ctx->tess_factor_ring_va, ctx->tess_factor_ring_size);
        if (set != 0)
           fprintf(stderr, "radv/ps5: sceAgcDriverSetTFRing(0x%llx, %u) failed: 0x%08x\n",
-@@ -579,6 +691,13 @@
-       simple_mtx_unlock(&queue->submit_lock);
+@@ -580,6 +848,7 @@ radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_subm
        radv_ps5_sync_signal_seq(signal_count, signals, MAX2(last, depends));
        return VK_SUCCESS;
-+   }
-+
-+   // An empty submission above can alias a pending sequence. A submission
-+   // with GPU work must acquire the single software dispatch slot first.
-+   if (!radv_ps5_drain_native_dispatch()) {
-+      simple_mtx_unlock(&queue->submit_lock);
-+      return VK_ERROR_DEVICE_LOST;
     }
++   const uint64_t plan_start = profile ? os_time_get_nano() : 0;
  
     /* The initial preambles (every submission starts from the state they set,
-@@ -661,21 +780,32 @@
+     * as each amdgpu submission does), the streams, the postambles, then the
+@@ -610,12 +879,14 @@ radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_subm
+    uint32_t count = preamble_words + RADV_PS5_COMPLETION_WORDS;
+    uint32_t fill = preamble_words;
+    bool too_large = false;
++   unsigned parts = 1;
+    for (unsigned u = 0; u < unit_count; u++) {
+       struct radv_ps5_unit *const unit = util_dynarray_element(&units, struct radv_ps5_unit, u);
+       if (preamble_words + unit->words > room)
+          too_large = true;
+       if (fill > preamble_words && fill + unit->words > room) {
+          unit->starts_part = true;
++         parts++;
+          count += preamble_words;
+          fill = preamble_words;
+       }
+@@ -624,8 +895,22 @@ radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_subm
+    }
+ 
+    const uint64_t seq = queue->submitted_seq + 1;
++   const uint64_t completed = radv_ps5_queue_poll(queue);
++   const uint64_t dispatch_start = os_time_get_nano();
++   const uint64_t returned = p_atomic_read(&radv_ps5_native_returned_seq);
++   const uint64_t hold_until = p_atomic_read(&radv_ps5_native_async_until_ns);
++   const bool urgent_report = radv_ps5_urgent_report;
++   const bool keep_offload = radv_ps5_should_dispatch(seq - 1, completed, returned, hold_until, dispatch_start,
++                                                      parts, urgent_report);
++   const bool dispatch = !too_large && keep_offload && radv_ps5_platform_runs_gpu() &&
++                         radv_ps5_start_dispatch();
++   if (dispatch)
++      submit_dispatch_wait_slot(&radv_ps5_dispatch);
++   else if (!too_large)
++      radv_ps5_drain_native_dispatch();
++
+    const uint64_t claim_start = os_time_get_nano();
+-   uint32_t *const words = too_large ? NULL : radv_ps5_queue_claim(queue, count, seq);
++   uint32_t *const words = too_large || radv_ps5_async_submit_failed() ? NULL : radv_ps5_queue_claim(queue, count, seq);
+    const uint64_t copy_start = os_time_get_nano();
+    if (!words) {
+       simple_mtx_unlock(&queue->submit_lock);
+@@ -661,21 +946,53 @@ radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_subm
     util_dynarray_fini(&units);
  
     const uint64_t copy_end = os_time_get_nano();
-+   const uint64_t completed = p_atomic_read(&queue->completed_seq);
-+   const unsigned parts = util_dynarray_num_elements(&starts, uint32_t);
-+   const bool pressured = seq > completed && seq - completed > 2;
-+   const bool dispatch = pressured && parts == 1 && radv_ps5_platform_runs_gpu() && radv_ps5_start_dispatch();
++   assert(parts == util_dynarray_num_elements(&starts, uint32_t));
 +   const struct radv_ps5_native_batch batch = {
 +      .queue = queue,
 +      .words = words,
@@ -176,9 +586,16 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5
 +      .seq = seq,
 +      .claim_ns = copy_start - claim_start,
 +      .copy_ns = copy_end - copy_start,
++      .report_enqueued_ns = urgent_report && dispatch ? copy_end : 0,
 +   };
 +
-+   // Publish the sequence, but only the GPU's end-of-pipe packet completes it.
++   if (urgent_report) {
++      p_atomic_inc(&radv_ps5_report_batches);
++      if (!keep_offload && radv_ps5_should_dispatch(seq - 1, completed, returned, hold_until, dispatch_start,
++                                                    parts, false))
++         p_atomic_inc(&radv_ps5_report_direct);
++   }
++   // Only the GPU's end-of-pipe packet completes this published sequence.
     p_atomic_set(&queue->submitted_seq, seq);
     int submitted = 0;
 -   const unsigned parts = util_dynarray_num_elements(&starts, uint32_t);
@@ -187,10 +604,27 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5
 -      const uint32_t end = i + 1 < parts ? *util_dynarray_element(&starts, uint32_t, i + 1) : count;
 -      submitted = radv_ps5_submit(words + start, end - start, queue->marker, (uint32_t)seq);
 +   if (dispatch) {
-+      radv_ps5_dispatch_batch = batch;
-+      submit_dispatch_publish(&radv_ps5_dispatch, &radv_ps5_dispatch_batch);
++      struct radv_ps5_native_batch *const slot = &radv_ps5_dispatch_batches[seq % RADV_PS5_DISPATCH_DEPTH];
++      *slot = batch;
++      submit_dispatch_publish(&radv_ps5_dispatch, slot);
 +   } else {
 +      submitted = radv_ps5_run_native_batch(&batch, &starts);
++   }
++   if (profile) {
++      radv_ps5_profile = (struct radv_ps5_queue_profile){
++         .wait_ns = lock_start - wait_start,
++         .lock_ns = locked - lock_start,
++         .tess_ns = plan_start - locked,
++         .plan_ns = dispatch_start - plan_start,
++         .dispatch_ns = claim_start - dispatch_start,
++         .claim_ns = batch.claim_ns,
++         .copy_ns = batch.copy_ns,
++         .native_ns = dispatch ? 0 : os_time_get_nano() - copy_end,
++         .words = count,
++         .parts = parts,
++         .dispatched = dispatch,
++         .valid = true,
++      };
     }
     util_dynarray_fini(&starts);
 -   radv_ps5_note_submission(count, copy_start - claim_start, copy_end - copy_start);
@@ -203,7 +637,52 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5
     ctx->queue_used[submit->ip_type][submit->queue_index] = true;
     radv_ps5_sync_signal_seq(signal_count, signals, seq);
     return VK_SUCCESS;
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+index 8da2d687237b9f86aa8c83e9699ae9909312939a..324e63c81a8cf573276099efdebfad6d6ab89c4d 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -899,6 +899,14 @@ radv_ps5_submit_times(uint64_t times[3])
+       times[i] = p_atomic_xchg(&radv_ps5_submit_ns[i], 0);
+ }
+ 
++void
++radv_ps5_sample_submit_times(uint64_t times[2])
++{
++   /* Called by the serialized native submitter before and after a batch. */
++   times[0] = radv_ps5_submit_ns[0];
++   times[1] = radv_ps5_submit_ns[1];
++}
++
+ int
+ radv_ps5_set_tess_factor_ring(uint64_t va, uint32_t size)
+ {
+@@ -1182,6 +1190,12 @@ radv_ps5_submit_times(uint64_t times[3])
+    times[0] = times[1] = times[2] = 0;
+ }
+ 
++void
++radv_ps5_sample_submit_times(uint64_t times[2])
++{
++   times[0] = times[1] = 0;
++}
++
+ int
+ radv_ps5_set_tess_factor_ring(uint64_t va, uint32_t size)
+ {
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+index 70b718ec91f53f4336f2c488aee09973c3e602fc..cef19098d95d778d86f8d6a192476e8328397a3e 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+@@ -119,6 +119,7 @@ int radv_ps5_submit(uint32_t *words, uint32_t count, volatile uint32_t *marker,
+  * flush, in sceAgcDriverSubmitDcb and in sceAgcSuspendPoint (called with the
+  * submit lock held, as radv_ps5_submit is). */
+ void radv_ps5_submit_times(uint64_t times[3]);
++void radv_ps5_sample_submit_times(uint64_t times[2]);
+ /* The tessellation factor ring the GPU uses from the next submission on (AGC
+  * owns its registers); 0 or the system software's error. */
+ int radv_ps5_set_tess_factor_ring(uint64_t va, uint32_t size);
 diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c b/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c
+index a01b3bcc0556c22955ab68aa6f2aa8ee4b774a3e..2aabfae2389d720df30d35995d104bc84d192b84 100644
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c
 @@ -5,6 +5,8 @@
@@ -215,7 +694,7 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c b/src/amd/vulkan/winsys/p
  
  #include "util/os_time.h"
  #include "vk_sync.h"
-@@ -112,6 +114,8 @@
+@@ -112,6 +114,8 @@ radv_ps5_sync_ready(struct radv_ps5_queue *queue, const struct radv_ps5_sync *sy
     return sync->seq == 0 || radv_ps5_queue_poll(queue) >= sync->seq;
  }
  
@@ -224,7 +703,7 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c b/src/amd/vulkan/winsys/p
  static VkResult
  radv_ps5_sync_wait_many(struct vk_device *device, uint32_t wait_count, const struct vk_sync_wait *waits,
                          enum vk_sync_wait_flags flags, uint64_t abs_timeout_ns)
-@@ -122,6 +126,10 @@
+@@ -122,6 +126,10 @@ radv_ps5_sync_wait_many(struct vk_device *device, uint32_t wait_count, const str
  
     mtx_lock(&queue->sync_lock);
     for (;;) {
@@ -235,7 +714,7 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c b/src/amd/vulkan/winsys/p
        uint32_t ready = 0;
        /* The sequence the slowest ready-but-running wait still needs. */
        uint64_t need = 0;
-@@ -158,11 +166,11 @@
+@@ -158,11 +166,11 @@ radv_ps5_sync_wait_many(struct vk_device *device, uint32_t wait_count, const str
        }
        /* A signal still has to be submitted: sleep until one is, or a
         * millisecond passes so running work is polled too. */
@@ -253,9 +732,38 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c b/src/amd/vulkan/winsys/p
  }
  
 diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+index 0d0382ce29dddb4f9e7b891424155964124d98ab..db2c9c82863b200f208206f721364cf5a0916028 100644
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
-@@ -88,9 +88,13 @@
+@@ -59,16 +59,22 @@ radv_ps5_queue_get(void)
+ uint64_t
+ radv_ps5_queue_poll(struct radv_ps5_queue *queue)
+ {
+-   const uint64_t submitted = p_atomic_read(&queue->submitted_seq);
+    /* The marker holds the low 32 bits of the newest sequence the GPU has run.
+     * Its CPU cache line may hold an older value, so it is evicted before the
+     * read, as ps5vk's marker poll does. */
+    radv_ps5_cpu_flush((const void *)queue->marker, sizeof(*queue->marker));
+-   const uint32_t marker = *queue->marker;
+-   /* The GPU never lags the CPU by 2^32 submissions, so the newest sequence
+-    * with these low bits that is not past the submitted one is the one. */
+-   const uint64_t completed = submitted - (uint32_t)((uint32_t)submitted - marker);
++   const uint32_t marker = p_atomic_read(queue->marker);
++   /* The submitter publishes the sequence before the GPU can write its
++    * marker. Read submitted_seq after the marker so a concurrent completion
++    * cannot be decoded against an older sequence. */
++   const uint64_t submitted = p_atomic_read(&queue->submitted_seq);
++   const uint32_t lag = (uint32_t)submitted - marker;
+    uint64_t known = p_atomic_read(&queue->completed_seq);
++   if (lag > submitted)
++      return known;
++
++   /* The GPU never lags the CPU by 2^32 submissions. */
++   const uint64_t completed = submitted - lag;
+    while (completed > known) {
+       const uint64_t seen = p_atomic_cmpxchg(&queue->completed_seq, known, completed);
+       if (seen == known) {
+@@ -88,9 +94,13 @@ radv_ps5_queue_poll(struct radv_ps5_queue *queue)
   * end well inside a millisecond (PS5_Vulkan R36). */
  #define RADV_PS5_SPIN_NS UINT64_C(1500000)
  
@@ -269,7 +777,7 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys
     uint64_t completed = radv_ps5_queue_poll(queue);
     if (completed >= seq)
        return true;
-@@ -99,6 +103,8 @@
+@@ -99,6 +109,8 @@ radv_ps5_queue_wait_seq(struct radv_ps5_queue *queue, uint64_t seq, uint64_t abs
     uint64_t progress_at = now;
     uint64_t last = completed;
     for (;;) {
@@ -278,7 +786,166 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys
        completed = radv_ps5_queue_poll(queue);
        if (completed >= seq)
           return true;
+diff --git a/src/amd/vulkan/winsys/ps5/submit-dispatch.h b/src/amd/vulkan/winsys/ps5/submit-dispatch.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..14d5371b6ef3608dae20c07a31fc0e4064c03e47
+--- /dev/null
++++ b/src/amd/vulkan/winsys/ps5/submit-dispatch.h
+@@ -0,0 +1,93 @@
++#pragma once
++
++/* The caller serializes publication. The worker never takes the caller's
++ * lock. Count the executing job against capacity and keep it owned until
++ * execute returns. */
++#define RADV_PS5_DISPATCH_DEPTH 2
++
++struct submit_dispatch {
++   mtx_t mutex;
++   cnd_t changed;
++   thrd_t thread;
++   void (*execute)(void *);
++   void *jobs[RADV_PS5_DISPATCH_DEPTH];
++   unsigned first;
++   unsigned count;
++   bool stopping;
++};
++
++static int submit_dispatch_run(void *opaque)
++{
++   struct submit_dispatch *dispatch = opaque;
++   mtx_lock(&dispatch->mutex);
++   for (;;) {
++      while (!dispatch->count && !dispatch->stopping)
++         cnd_wait(&dispatch->changed, &dispatch->mutex);
++      if (!dispatch->count)
++         break;
++      void *job = dispatch->jobs[dispatch->first];
++      mtx_unlock(&dispatch->mutex);
++      dispatch->execute(job);
++      mtx_lock(&dispatch->mutex);
++      dispatch->jobs[dispatch->first] = NULL;
++      dispatch->first = (dispatch->first + 1) % RADV_PS5_DISPATCH_DEPTH;
++      dispatch->count--;
++      cnd_broadcast(&dispatch->changed);
++   }
++   mtx_unlock(&dispatch->mutex);
++   return 0;
++}
++
++static bool submit_dispatch_start(struct submit_dispatch *dispatch, void (*execute)(void *))
++{
++   dispatch->execute = execute;
++   if (mtx_init(&dispatch->mutex, mtx_plain) != thrd_success)
++      return false;
++   if (cnd_init(&dispatch->changed) != thrd_success) {
++      mtx_destroy(&dispatch->mutex);
++      return false;
++   }
++   if (thrd_create(&dispatch->thread, submit_dispatch_run, dispatch) != thrd_success) {
++      cnd_destroy(&dispatch->changed);
++      mtx_destroy(&dispatch->mutex);
++      return false;
++   }
++   return true;
++}
++
++static void submit_dispatch_wait(struct submit_dispatch *dispatch)
++{
++   mtx_lock(&dispatch->mutex);
++   while (dispatch->count)
++      cnd_wait(&dispatch->changed, &dispatch->mutex);
++   mtx_unlock(&dispatch->mutex);
++}
++
++static inline void submit_dispatch_wait_slot(struct submit_dispatch *dispatch)
++{
++   mtx_lock(&dispatch->mutex);
++   while (dispatch->count == RADV_PS5_DISPATCH_DEPTH)
++      cnd_wait(&dispatch->changed, &dispatch->mutex);
++   mtx_unlock(&dispatch->mutex);
++}
++
++static void submit_dispatch_publish(struct submit_dispatch *dispatch, void *job)
++{
++   mtx_lock(&dispatch->mutex);
++   assert(!dispatch->stopping && dispatch->count < RADV_PS5_DISPATCH_DEPTH && job);
++   dispatch->jobs[(dispatch->first + dispatch->count) % RADV_PS5_DISPATCH_DEPTH] = job;
++   dispatch->count++;
++   cnd_broadcast(&dispatch->changed);
++   mtx_unlock(&dispatch->mutex);
++}
++
++static inline void submit_dispatch_stop(struct submit_dispatch *dispatch)
++{
++   mtx_lock(&dispatch->mutex);
++   dispatch->stopping = true;
++   cnd_broadcast(&dispatch->changed);
++   mtx_unlock(&dispatch->mutex);
++   thrd_join(dispatch->thread, NULL);
++   cnd_destroy(&dispatch->changed);
++   mtx_destroy(&dispatch->mutex);
++}
+diff --git a/src/util/ps5-cond-wait.h b/src/util/ps5-cond-wait.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..769b3138b8b7a4ac4c5837f35bab99ad74942300
+--- /dev/null
++++ b/src/util/ps5-cond-wait.h
+@@ -0,0 +1,15 @@
++#pragma once
++
++/* C11 condition variables use TIME_UTC. The caller measures and bounds the
++ * remaining time on the monotonic clock before entering this wait. */
++static inline int ps5_cond_wait_for(cnd_t *condition, mtx_t *mutex, uint64_t remaining_ns)
++{
++   struct timespec until;
++   if (timespec_get(&until, TIME_UTC) != TIME_UTC)
++      return thrd_error;
++
++   const uint64_t nanos = until.tv_nsec + remaining_ns;
++   until.tv_sec += nanos / UINT64_C(1000000000);
++   until.tv_nsec = nanos % UINT64_C(1000000000);
++   return cnd_timedwait(condition, mutex, &until);
++}
+diff --git a/src/vulkan/wsi/videoout_refresh_policy.h b/src/vulkan/wsi/videoout_refresh_policy.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..030f2d4381147a0f859d17182c404c757760b78f
+--- /dev/null
++++ b/src/vulkan/wsi/videoout_refresh_policy.h
+@@ -0,0 +1,32 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef VIDEOOUT_REFRESH_POLICY_H
++#define VIDEOOUT_REFRESH_POLICY_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#define VIDEOOUT_ATTRIBUTE3_HIGH_FRAME_RATE 0x40u
++#define VIDEOOUT_ATTRIBUTE3_VRR 0x40000u
++
++enum videoout_refresh_observation {
++   VIDEOOUT_REFRESH_RESTORE,
++   VIDEOOUT_REFRESH_HIGH_PERIOD,
++   VIDEOOUT_REFRESH_VRR_IDLE_POSSIBLE,
++};
++
++/* After a successful VideoOut request, an idle VRR screen can sit around 48 Hz
++ * until the first flip. Keep that mode pending the hardware observation.
++ * Retain the normal restoration path for a failed sample or fixed 60 Hz.
++ * https://github.com/mihawk-99/PS5_Mesa/issues/4
++ */
++static inline enum videoout_refresh_observation
++videoout_refresh_check(uint64_t period_ns, bool declares_vrr)
++{
++   if (period_ns > 0 && period_ns <= UINT64_C(12500000))
++      return VIDEOOUT_REFRESH_HIGH_PERIOD;
++   if (declares_vrr && period_ns > UINT64_C(18500000) && period_ns <= UINT64_C(25000000))
++      return VIDEOOUT_REFRESH_VRR_IDLE_POSSIBLE;
++   return VIDEOOUT_REFRESH_RESTORE;
++}
++
++#endif
 diff --git a/src/vulkan/wsi/wsi_common_videoout.c b/src/vulkan/wsi/wsi_common_videoout.c
+index 1f59ac2120e87ceab6ed19c9d132d8cf34023528..a1db5f5fa7ad60555538ca448efedc85189cab13 100644
 --- a/src/vulkan/wsi/wsi_common_videoout.c
 +++ b/src/vulkan/wsi/wsi_common_videoout.c
 @@ -45,8 +45,11 @@
@@ -311,21 +978,21 @@ diff --git a/src/vulkan/wsi/wsi_common_videoout.c b/src/vulkan/wsi/wsi_common_vi
  
  #if !defined(__PROSPERO__)
  /* The host model: flips show at once and a vblank comes every millisecond,
-@@ -104,6 +103,13 @@
- sceVideoOutOpen(int32_t user, int32_t bus, int32_t index, const void *parameter)
- {
+@@ -106,6 +105,13 @@ sceVideoOutOpen(int32_t user, int32_t bus, int32_t index, const void *parameter)
     return 1;
-+}
-+
+ }
+ 
 +static int
 +sceVideoOutClose(int32_t handle)
 +{
 +   host_shown_argument = 0;
 +   return 0;
- }
- 
++}
++
  static int
-@@ -260,6 +266,10 @@
+ sceVideoOutSetFlipRate(int32_t handle, int32_t rate)
+ {
+@@ -260,6 +266,10 @@ struct wsi_videoout_output {
     struct wsi_videoout_set {
        const struct wsi_videoout_size *size;
        uint8_t *buffers;
@@ -336,7 +1003,7 @@ diff --git a/src/vulkan/wsi/wsi_common_videoout.c b/src/vulkan/wsi/wsi_common_vi
     } sets[VIDEOOUT_SIZES];
     uint32_t set_count;
     /* The argument of the latest flip submitted; each flip's is one more. */
-@@ -277,6 +287,9 @@
+@@ -277,6 +287,9 @@ struct wsi_videoout_output {
  
     /* The flip thread and its queue. */
     bool thread_started;
@@ -346,7 +1013,7 @@ diff --git a/src/vulkan/wsi/wsi_common_videoout.c b/src/vulkan/wsi/wsi_common_vi
     thrd_t thread;
     struct wsi_videoout_present queue[VIDEOOUT_BUFFERS * 2];
     uint32_t queue_head, queue_count;
-@@ -316,22 +329,34 @@
+@@ -316,22 +329,34 @@ struct wsi_videoout {
  
  /* The title's param.json: /app0's, or the one PS5_VIDEOOUT_PARAM_JSON names, for a title
   * without /app0 (an elevated process does not see it). */
@@ -387,7 +1054,7 @@ diff --git a/src/vulkan/wsi/wsi_common_videoout.c b/src/vulkan/wsi/wsi_common_vi
  }
  
  /* The refresh period: the median of a few intervals between vblank waits,
-@@ -366,6 +391,8 @@
+@@ -366,6 +391,8 @@ static bool
  videoout_open_locked(void)
  {
     struct wsi_videoout_output *out = &videoout_output;
@@ -396,7 +1063,7 @@ diff --git a/src/vulkan/wsi/wsi_common_videoout.c b/src/vulkan/wsi/wsi_common_vi
     if (out->opened)
        return out->handle >= 0;
     out->opened = true;
-@@ -374,7 +401,8 @@
+@@ -374,7 +401,8 @@ videoout_open_locked(void)
        fprintf(stderr, "wsi/videoout: sceVideoOutOpen failed: 0x%08x\n", (unsigned)out->handle);
        return false;
     }
@@ -406,7 +1073,7 @@ diff --git a/src/vulkan/wsi/wsi_common_videoout.c b/src/vulkan/wsi/wsi_common_vi
        /* Positive: the output takes the mode. 0: it does not at the
         * console's present output, which is no error. A 1440p display answered
         * 0 while the console sent it 1080p (the console logged no 120 Hz format
-@@ -388,25 +416,24 @@
+@@ -388,25 +416,24 @@ videoout_open_locked(void)
              : -1;
        out->high_frame_rate = supported > 0 && configured == 0;
        if (out->high_frame_rate) {
@@ -437,16 +1104,15 @@ diff --git a/src/vulkan/wsi/wsi_common_videoout.c b/src/vulkan/wsi/wsi_common_vi
 -         fprintf(stderr,
 -                 "wsi/videoout: 119.88 Hz not offered on the console's present output (%d); presenting at 59.94 Hz\n",
 -                 supported);
--      }
 +         videoout_log_refresh(supported > 0 ? "refused" : "unsupported",
 +                              attributes, supported, configured, 0, 0);
-+      }
+       }
 +   } else {
 +      videoout_log_refresh("no_title_opt_in", attributes, -1, -1, 0, 0);
     }
     return true;
  }
-@@ -452,6 +479,8 @@
+@@ -452,6 +479,8 @@ videoout_register_locked(const struct wsi_videoout_size *size, const struct wsi_
     struct wsi_videoout_output *out = &videoout_output;
     for (uint32_t i = 0; i < out->set_count; i++) {
        if (out->sets[i].size == size) {
@@ -455,7 +1121,7 @@ diff --git a/src/vulkan/wsi/wsi_common_videoout.c b/src/vulkan/wsi/wsi_common_vi
           *set_out = &out->sets[i];
           return VK_SUCCESS;
        }
-@@ -487,6 +516,14 @@
+@@ -487,6 +516,14 @@ videoout_register_locked(const struct wsi_videoout_size *size, const struct wsi_
        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
  #endif
  
@@ -470,7 +1136,7 @@ diff --git a/src/vulkan/wsi/wsi_common_videoout.c b/src/vulkan/wsi/wsi_common_vi
     int result = index == 0 ? sceVideoOutSetFlipRate(out->handle, videoout_flip_rate) : 0;
     struct ps5_video_out_buffer registered[VIDEOOUT_BUFFERS];
     for (uint32_t i = 0; i < VIDEOOUT_BUFFERS; i++)
-@@ -505,8 +542,7 @@
+@@ -505,8 +542,7 @@ videoout_register_locked(const struct wsi_videoout_size *size, const struct wsi_
     }
     fprintf(stderr, "wsi/videoout: %ux%u framebuffers registered as set %u, buffers %u-%u\n", size->extent.width,
             size->extent.height, index, index * VIDEOOUT_BUFFERS, index * VIDEOOUT_BUFFERS + VIDEOOUT_BUFFERS - 1);
@@ -480,7 +1146,7 @@ diff --git a/src/vulkan/wsi/wsi_common_videoout.c b/src/vulkan/wsi/wsi_common_vi
     *set_out = &out->sets[index];
     return VK_SUCCESS;
  }
-@@ -527,16 +563,26 @@
+@@ -527,16 +563,26 @@ videoout_flip_thread(void *data)
     struct wsi_videoout_output *out = &videoout_output;
     mtx_lock(&out->lock);
     for (;;) {
@@ -509,7 +1175,7 @@ diff --git a/src/vulkan/wsi/wsi_common_videoout.c b/src/vulkan/wsi/wsi_common_vi
        const int64_t argument = out->flip_argument + 1;
        const int result = sceVideoOutSubmitFlip(out->handle, (int32_t)present.buffer, PS5_VIDEO_OUT_FLIP_VSYNC,
                                                 argument);
-@@ -553,6 +599,7 @@
+@@ -553,6 +599,7 @@ videoout_flip_thread(void *data)
        chain->in_flight--;
        cnd_broadcast(&out->changed);
     }
@@ -517,7 +1183,7 @@ diff --git a/src/vulkan/wsi/wsi_common_videoout.c b/src/vulkan/wsi/wsi_common_vi
     return 0;
  }
  
-@@ -1003,7 +1050,9 @@
+@@ -1003,7 +1050,9 @@ videoout_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain, const VkA
  {
     struct wsi_videoout_swapchain *chain = (struct wsi_videoout_swapchain *)wsi_chain;
     struct wsi_videoout_output *out = &videoout_output;
@@ -527,7 +1193,7 @@ diff --git a/src/vulkan/wsi/wsi_common_videoout.c b/src/vulkan/wsi/wsi_common_vi
  
     mtx_lock(&out->lock);
     for (;;) {
-@@ -1015,7 +1064,15 @@
+@@ -1015,7 +1064,15 @@ videoout_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain, const VkA
        const uint32_t index = videoout_free_buffer_locked(chain->first, chain->base.image_count, &vblank);
        if (index != UINT32_MAX) {
           out->buffer[index].held = true;
@@ -543,7 +1209,7 @@ diff --git a/src/vulkan/wsi/wsi_common_videoout.c b/src/vulkan/wsi/wsi_common_vi
           *image_index = index - chain->first;
           return VK_SUCCESS;
        }
-@@ -1023,23 +1080,18 @@
+@@ -1023,23 +1080,18 @@ videoout_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain, const VkA
           mtx_unlock(&out->lock);
           return VK_NOT_READY;
        }
@@ -575,7 +1241,7 @@ diff --git a/src/vulkan/wsi/wsi_common_videoout.c b/src/vulkan/wsi/wsi_common_vi
        }
     }
  }
-@@ -1123,6 +1175,10 @@
+@@ -1123,6 +1175,10 @@ videoout_swapchain_destroy(struct wsi_swapchain *wsi_chain, const VkAllocationCa
     }
     wsi_swapchain_finish(&chain->base);
     vk_free(pAllocator, chain);
@@ -586,7 +1252,7 @@ diff --git a/src/vulkan/wsi/wsi_common_videoout.c b/src/vulkan/wsi/wsi_common_vi
     return VK_SUCCESS;
  }
  
-@@ -1157,7 +1213,8 @@
+@@ -1157,7 +1213,8 @@ videoout_surface_create_swapchain(VkIcdSurfaceBase *icd_surface, VkDevice device
     if (result != VK_SUCCESS)
        return result;
  
@@ -596,7 +1262,7 @@ diff --git a/src/vulkan/wsi/wsi_common_videoout.c b/src/vulkan/wsi/wsi_common_vi
     const size_t size = sizeof(struct wsi_videoout_swapchain) + num_images * sizeof(struct wsi_image);
     struct wsi_videoout_swapchain *chain = vk_zalloc(pAllocator, size, 8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
     if (chain == NULL)
-@@ -1200,8 +1257,11 @@
+@@ -1200,8 +1257,11 @@ videoout_surface_create_swapchain(VkIcdSurfaceBase *icd_surface, VkDevice device
     if (out->current)
        out->current->retired = true;
     out->current = chain;
@@ -608,7 +1274,7 @@ diff --git a/src/vulkan/wsi/wsi_common_videoout.c b/src/vulkan/wsi/wsi_common_vi
     *swapchain_out = &chain->base;
     return VK_SUCCESS;
  }
-@@ -1243,3 +1303,79 @@
+@@ -1243,3 +1303,79 @@ void
  wsi_display_setup_syncobj_fd(struct wsi_device *wsi_device, int fd)
  {
  }
@@ -687,143 +1353,4 @@ diff --git a/src/vulkan/wsi/wsi_common_videoout.c b/src/vulkan/wsi/wsi_common_vi
 +   out->releasing = false;
 +   mtx_unlock(&out->lock);
 +   return result;
-+}
-diff --git a/src/amd/vulkan/winsys/ps5/submit-dispatch.h b/src/amd/vulkan/winsys/ps5/submit-dispatch.h
-new file mode 100644
---- /dev/null
-+++ b/src/amd/vulkan/winsys/ps5/submit-dispatch.h
-@@ -0,0 +1,77 @@
-+#pragma once
-+
-+/* The caller serializes publication. The worker never takes the caller's
-+ * lock. One job slot bounds host work ahead of native submission. */
-+struct submit_dispatch {
-+   mtx_t mutex;
-+   cnd_t changed;
-+   thrd_t thread;
-+   void (*execute)(void *);
-+   void *data;
-+   bool stopping;
-+};
-+
-+static int submit_dispatch_run(void *opaque)
-+{
-+   struct submit_dispatch *dispatch = opaque;
-+   mtx_lock(&dispatch->mutex);
-+   for (;;) {
-+      while (!dispatch->data && !dispatch->stopping)
-+         cnd_wait(&dispatch->changed, &dispatch->mutex);
-+      if (!dispatch->data)
-+         break;
-+      void *job = dispatch->data;
-+      mtx_unlock(&dispatch->mutex);
-+      dispatch->execute(job);
-+      mtx_lock(&dispatch->mutex);
-+      dispatch->data = NULL;
-+      cnd_broadcast(&dispatch->changed);
-+   }
-+   mtx_unlock(&dispatch->mutex);
-+   return 0;
-+}
-+
-+static bool submit_dispatch_start(struct submit_dispatch *dispatch, void (*execute)(void *))
-+{
-+   dispatch->execute = execute;
-+   if (mtx_init(&dispatch->mutex, mtx_plain) != thrd_success)
-+      return false;
-+   if (cnd_init(&dispatch->changed) != thrd_success) {
-+      mtx_destroy(&dispatch->mutex);
-+      return false;
-+   }
-+   if (thrd_create(&dispatch->thread, submit_dispatch_run, dispatch) != thrd_success) {
-+      cnd_destroy(&dispatch->changed);
-+      mtx_destroy(&dispatch->mutex);
-+      return false;
-+   }
-+   return true;
-+}
-+
-+static void submit_dispatch_wait(struct submit_dispatch *dispatch)
-+{
-+   mtx_lock(&dispatch->mutex);
-+   while (dispatch->data)
-+      cnd_wait(&dispatch->changed, &dispatch->mutex);
-+   mtx_unlock(&dispatch->mutex);
-+}
-+
-+static void submit_dispatch_publish(struct submit_dispatch *dispatch, void *job)
-+{
-+   mtx_lock(&dispatch->mutex);
-+   assert(!dispatch->data && job);
-+   dispatch->data = job;
-+   cnd_broadcast(&dispatch->changed);
-+   mtx_unlock(&dispatch->mutex);
-+}
-+
-+static inline void submit_dispatch_stop(struct submit_dispatch *dispatch)
-+{
-+   mtx_lock(&dispatch->mutex);
-+   dispatch->stopping = true;
-+   cnd_broadcast(&dispatch->changed);
-+   mtx_unlock(&dispatch->mutex);
-+   thrd_join(dispatch->thread, NULL);
-+   cnd_destroy(&dispatch->changed);
-+   mtx_destroy(&dispatch->mutex);
-+}
-diff --git a/src/vulkan/wsi/videoout_refresh_policy.h b/src/vulkan/wsi/videoout_refresh_policy.h
-new file mode 100644
---- /dev/null
-+++ b/src/vulkan/wsi/videoout_refresh_policy.h
-@@ -0,0 +1,32 @@
-+/* SPDX-License-Identifier: MIT */
-+#ifndef VIDEOOUT_REFRESH_POLICY_H
-+#define VIDEOOUT_REFRESH_POLICY_H
-+
-+#include <stdbool.h>
-+#include <stdint.h>
-+
-+#define VIDEOOUT_ATTRIBUTE3_HIGH_FRAME_RATE 0x40u
-+#define VIDEOOUT_ATTRIBUTE3_VRR 0x40000u
-+
-+enum videoout_refresh_observation {
-+   VIDEOOUT_REFRESH_RESTORE,
-+   VIDEOOUT_REFRESH_HIGH_PERIOD,
-+   VIDEOOUT_REFRESH_VRR_IDLE_POSSIBLE,
-+};
-+
-+/* After a successful VideoOut request, an idle VRR screen can sit around 48 Hz
-+ * until the first flip. Keep that mode pending the hardware observation.
-+ * Retain the normal restoration path for a failed sample or fixed 60 Hz.
-+ * https://github.com/mihawk-99/PS5_Mesa/issues/4
-+ */
-+static inline enum videoout_refresh_observation
-+videoout_refresh_check(uint64_t period_ns, bool declares_vrr)
-+{
-+   if (period_ns > 0 && period_ns <= UINT64_C(12500000))
-+      return VIDEOOUT_REFRESH_HIGH_PERIOD;
-+   if (declares_vrr && period_ns > UINT64_C(18500000) && period_ns <= UINT64_C(25000000))
-+      return VIDEOOUT_REFRESH_VRR_IDLE_POSSIBLE;
-+   return VIDEOOUT_REFRESH_RESTORE;
-+}
-+
-+#endif
-diff --git a/src/util/ps5-cond-wait.h b/src/util/ps5-cond-wait.h
-new file mode 100644
---- /dev/null
-+++ b/src/util/ps5-cond-wait.h
-@@ -0,0 +1,15 @@
-+#pragma once
-+
-+/* C11 condition variables use TIME_UTC. The caller measures and bounds the
-+ * remaining time on the monotonic clock before entering this wait. */
-+static inline int ps5_cond_wait_for(cnd_t *condition, mtx_t *mutex, uint64_t remaining_ns)
-+{
-+   struct timespec until;
-+   if (timespec_get(&until, TIME_UTC) != TIME_UTC)
-+      return thrd_error;
-+
-+   const uint64_t nanos = until.tv_nsec + remaining_ns;
-+   until.tv_sec += nanos / UINT64_C(1000000000);
-+   until.tv_nsec = nanos % UINT64_C(1000000000);
-+   return cnd_timedwait(condition, mutex, &until);
 +}

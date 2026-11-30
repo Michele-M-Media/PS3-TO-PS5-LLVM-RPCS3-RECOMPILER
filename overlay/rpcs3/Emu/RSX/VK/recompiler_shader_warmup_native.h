@@ -2,6 +2,7 @@
 
 #include "recompiler_shader_warmup_cache.h"
 #include "recompiler_feedback_pass.h"
+#include "rpcs3_shader_preload_catalog.h"
 #include "Emu/cache_utils.hpp"
 #include "Emu/System.h"
 #include "Emu/system_config.h"
@@ -52,9 +53,29 @@ namespace vk::recompiler_warmup
 	};
 	static_assert(std::is_trivially_copyable_v<record>);
 
+	inline bool is_rsx_color_target(VkFormat format)
+	{
+		// These surface formats are produced by VKGSRender but are not startup presets.
+		switch (format)
+		{
+		case VK_FORMAT_R5G6B5_UNORM_PACK16:
+		case VK_FORMAT_A1R5G5B5_UNORM_PACK16:
+		case VK_FORMAT_R32G32B32A32_SFLOAT:
+			return true;
+		default:
+			return std::find(std::begin(shader_preload_catalog::source_formats),
+				std::end(shader_preload_catalog::source_formats), format) !=
+				std::end(shader_preload_catalog::source_formats);
+		}
+	}
+
 	inline bool valid_record(const record& data, const vk::render_device& device)
 	{
 		constexpr u64 valid_options = COMPILER_OPT_ALL_VS_MASK | COMPILER_OPT_ALL_FS_MASK;
+		// VKRenderPass encodes raster-only passes with bit 63, and input attachments in 37-41.
+		// Input attachment and reserved bits still use the normal draw-time path.
+		constexpr u64 no_attachments_flag = u64{1} << 63;
+		const bool no_attachments = (data.renderpass & no_attachments_flag) != 0;
 		const auto samples = data.multisample.rasterizationSamples;
 		if ((data.options & ~valid_options) || std::popcount(data.options & COMPILER_OPT_ALPHA_TEST_MASK) > 1 ||
 			data.blend.attachmentCount > 4 || data.input.pNext || data.depth.pNext || data.blend.pNext ||
@@ -65,7 +86,8 @@ namespace vk::recompiler_warmup
 			data.raster.sType != VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO ||
 			data.multisample.sType != VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO ||
 			!recompiler_shader_warmup::sample_count_matches(data.renderpass, samples) ||
-			(data.renderpass >> 37) || (data.depth.depthBoundsTestEnable && !device.get_depth_bounds_support()))
+			((data.renderpass & ~no_attachments_flag) >> 37) ||
+			(data.depth.depthBoundsTestEnable && !device.get_depth_bounds_support()))
 		{
 			return false;
 		}
@@ -73,46 +95,75 @@ namespace vk::recompiler_warmup
 		// Validate render states before creating Vulkan pipelines from the journal.
 		const auto color = static_cast<VkFormat>(data.renderpass & 0xff);
 		const auto depth = static_cast<VkFormat>((data.renderpass >> 8) & 0xff);
-		if (color != VK_FORMAT_UNDEFINED && color != VK_FORMAT_B8G8R8A8_UNORM &&
-			color != VK_FORMAT_R16G16B16A16_SFLOAT && color != VK_FORMAT_R32_SFLOAT)
+		const bool has_stencil = depth == VK_FORMAT_D24_UNORM_S8_UINT || depth == VK_FORMAT_D32_SFLOAT_S8_UINT;
+		if (color != VK_FORMAT_UNDEFINED && !is_rsx_color_target(color))
 			return false;
-		if (depth != VK_FORMAT_UNDEFINED && depth != VK_FORMAT_D24_UNORM_S8_UINT && depth != VK_FORMAT_D32_SFLOAT_S8_UINT)
+		if (depth != VK_FORMAT_UNDEFINED && depth != VK_FORMAT_D16_UNORM && depth != VK_FORMAT_D32_SFLOAT && !has_stencil)
 			return false;
 		if ((data.blend.attachmentCount > 0) != (color != VK_FORMAT_UNDEFINED) ||
-			(color == VK_FORMAT_UNDEFINED && depth == VK_FORMAT_UNDEFINED))
+			no_attachments != (color == VK_FORMAT_UNDEFINED && depth == VK_FORMAT_UNDEFINED))
 			return false;
-		if (samples != VK_SAMPLE_COUNT_1_BIT)
+		const auto& gpu = device.gpu();
+		const auto& limits = gpu.get_limits();
+		if (data.blend.attachmentCount > std::min(limits.maxColorAttachments, limits.maxFragmentOutputAttachments) ||
+			(no_attachments && !(limits.framebufferNoAttachmentsSampleCounts & samples)))
+			return false;
+		const bool multisampling_enabled = g_cfg.video.antialiasing_level != msaa_level::none;
+		if ((data.multisample.alphaToOneEnable && (!multisampling_enabled || !device.get_alpha_to_one_support())) ||
+			!std::isfinite(data.multisample.minSampleShading) || data.multisample.minSampleShading < 0.f ||
+			data.multisample.minSampleShading > 1.f)
+			return false;
+		if (data.multisample.sampleShadingEnable)
 		{
-			const auto& gpu = device.gpu();
-			const auto& limits = gpu.get_limits();
 			VkPhysicalDeviceFeatures features{};
 			vkGetPhysicalDeviceFeatures(gpu, &features);
-			if (g_cfg.video.antialiasing_level == msaa_level::none ||
-				(color != VK_FORMAT_UNDEFINED && !(limits.framebufferColorSampleCounts & samples)) ||
-				(depth != VK_FORMAT_UNDEFINED && (!(limits.framebufferDepthSampleCounts & samples) ||
-					!(limits.framebufferStencilSampleCounts & samples))) ||
-				(data.multisample.sampleShadingEnable && !features.sampleRateShading) ||
-				(data.multisample.alphaToOneEnable && !device.get_alpha_to_one_support()) ||
-				!std::isfinite(data.multisample.minSampleShading) || data.multisample.minSampleShading < 0.f ||
-				data.multisample.minSampleShading > 1.f)
+			if (!multisampling_enabled || !features.sampleRateShading)
 				return false;
 		}
+		if (samples != VK_SAMPLE_COUNT_1_BIT)
+		{
+			if (!multisampling_enabled ||
+				(color != VK_FORMAT_UNDEFINED && !(limits.framebufferColorSampleCounts & samples)) ||
+				(depth != VK_FORMAT_UNDEFINED && !(limits.framebufferDepthSampleCounts & samples)) ||
+				(has_stencil && !(limits.framebufferStencilSampleCounts & samples)))
+				return false;
+		}
+		const auto attachment_count = data.blend.attachmentCount + (depth != VK_FORMAT_UNDEFINED);
 		for (unsigned i = 0; i < 5; ++i)
 		{
 			const u64 layout = (data.renderpass >> (22 + 3 * i)) & 7;
-			const auto attachment_count = data.blend.attachmentCount + (depth != VK_FORMAT_UNDEFINED);
-			if ((i < attachment_count) != (layout != 0))
-				return false;
-			if (layout > 3 && (layout != recompiler_feedback::feedback_layout || !device.get_framebuffer_loops_support()))
+			if (i >= attachment_count)
+			{
+				if (layout)
+					return false;
+				continue;
+			}
+			const auto ordinary_layout = i < data.blend.attachmentCount ?
+				VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+			if (layout != VK_IMAGE_LAYOUT_GENERAL && layout != static_cast<u64>(ordinary_layout) &&
+				(layout != recompiler_feedback::feedback_layout || !device.get_framebuffer_loops_support()))
 				return false;
 		}
-		if (color == VK_FORMAT_R32_SFLOAT &&
-			std::any_of(data.attachments, data.attachments + data.blend.attachmentCount,
-				[](const auto& attachment) { return attachment.blendEnable; }) &&
-			!(device.get_format_properties(color).optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT))
-			return false;
-		return (color == VK_FORMAT_UNDEFINED || (device.get_format_properties(color).optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) &&
-			(depth == VK_FORMAT_UNDEFINED || (device.get_format_properties(depth).optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT));
+		const auto supports_attachment_samples = [&](VkFormat format, VkImageUsageFlags usage)
+		{
+			VkImageFormatProperties properties{};
+			return vkGetPhysicalDeviceImageFormatProperties(gpu, format, VK_IMAGE_TYPE_2D,
+				VK_IMAGE_TILING_OPTIMAL, usage, 0, &properties) == VK_SUCCESS &&
+				(properties.sampleCounts & samples);
+		};
+		if (color != VK_FORMAT_UNDEFINED)
+		{
+			const auto color_features = device.get_format_properties(color).optimalTilingFeatures;
+			if (!(color_features & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) ||
+				!supports_attachment_samples(color, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ||
+				(!(color_features & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT) &&
+					std::any_of(data.attachments, data.attachments + data.blend.attachmentCount,
+						[](const auto& attachment) { return attachment.blendEnable; })))
+				return false;
+		}
+		return depth == VK_FORMAT_UNDEFINED ||
+			((device.get_format_properties(depth).optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) &&
+				supports_attachment_samples(depth, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT));
 	}
 
 	inline record from_pipeline(u64 options, const vk::pipeline_props& props)
@@ -147,13 +198,24 @@ namespace vk::recompiler_warmup
 			const std::string cache = rpcs3::cache::get_ppu_cache();
 			if (cache.empty())
 				return;
-			path = cache + "recompiler-rsx-warmup-v1.bin";
+			path = cache + "recompiler-rsx-warmup-v2.bin";
 			VkPhysicalDeviceProperties properties{};
 			vkGetPhysicalDeviceProperties(device.gpu(), &properties);
 			device_profile = {properties.vendorID, properties.deviceID, properties.driverVersion, properties.apiVersion};
 			static_assert(VK_UUID_SIZE == 4 * sizeof(std::uint32_t));
 			std::memcpy(device_profile.data() + 4, properties.pipelineCacheUUID, VK_UUID_SIZE);
-			const fs::file file(path);
+			fs::file file(path);
+			const bool legacy = !file;
+			if (legacy)
+			{
+				const auto legacy_path = cache + "recompiler-rsx-warmup-v1.bin";
+				if (fs::is_file(legacy_path + ".in-progress"))
+				{
+					rsx_log.warning("RECOMPILER_SHADER_WARMUP: retained legacy journal after interrupted preload");
+					return;
+				}
+				file = fs::file(legacy_path);
+			}
 			if (!file)
 				return;
 			const auto size = file.size();
@@ -168,8 +230,15 @@ namespace vk::recompiler_warmup
 				return;
 			if (auto decoded = recompiler_shader_warmup::decode<record>(device_profile, bytes))
 			{
-				for (const auto& item : *decoded)
+				for (auto& item : *decoded)
 				{
+					if (legacy)
+					{
+						const auto options = recompiler_shader_warmup::migrate_v1_options(item.options);
+						if (!options)
+							continue;
+						item.options = *options;
+					}
 					if (valid_record(item, device))
 						records.push_back(item);
 				}

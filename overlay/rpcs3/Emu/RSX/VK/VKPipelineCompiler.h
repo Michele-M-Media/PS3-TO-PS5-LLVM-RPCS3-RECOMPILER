@@ -37,16 +37,12 @@ namespace vk
 			if (memcmp(&state.ds, &other.state.ds, sizeof(VkPipelineDepthStencilStateCreateInfo)))
 				return false;
 
-			if (state.ms.rasterizationSamples != VK_SAMPLE_COUNT_1_BIT)
-			{
-				if (memcmp(&state.ms, &other.state.ms, sizeof(VkPipelineMultisampleStateCreateInfo)))
-					return false;
+			if (memcmp(&state.ms, &other.state.ms, sizeof(VkPipelineMultisampleStateCreateInfo)))
+				return false;
 
-				if (state.temp_storage.msaa_sample_mask != other.state.temp_storage.msaa_sample_mask)
-					return false;
-			}
-
-			return true;
+			// At 1x we do not submit a sample mask, but still use alpha-to-coverage and alpha-to-one.
+			return state.ms.rasterizationSamples == VK_SAMPLE_COUNT_1_BIT ||
+				state.temp_storage.msaa_sample_mask == other.state.temp_storage.msaa_sample_mask;
 		}
 	};
 
@@ -58,7 +54,8 @@ namespace vk
 			COMPILE_DEFAULT = 0,
 			COMPILE_INLINE = 1,
 			COMPILE_DEFERRED = 2,
-			SEPARATE_SHADER_OBJECTS = 4
+			SEPARATE_SHADER_OBJECTS = 4,
+			USE_LAST_PROVOKING_VERTEX = 8
 		};
 
 		using op_flags = rsx::flags32_t;
@@ -69,7 +66,7 @@ namespace vk
 		pipe_compiler();
 		~pipe_compiler();
 
-		void initialize(const vk::render_device* pdev);
+		void initialize(const vk::render_device* pdev, VkPipelineCache pipe_cache);
 
 		std::unique_ptr<glsl::program> compile(
 			const VkComputePipelineCreateInfo& cs,
@@ -187,6 +184,7 @@ namespace vk
 
 		const vk::render_device* m_device = nullptr;
 		lf_queue<pipe_compiler_job> m_work_queue;
+		VkPipelineCache m_pipeline_cache = VK_NULL_HANDLE;
 
 		std::unique_ptr<glsl::program> int_compile_compute_pipe(
 			const VkComputePipelineCreateInfo& create_info,
@@ -213,7 +211,8 @@ namespace vk
 			op_flags flags);
 	};
 
-	void initialize_pipe_compiler(int num_worker_threads = -1);
+	void initialize_pipe_compiler(int num_worker_threads = 0, VkPipelineCache pipe_cache = VK_NULL_HANDLE);
+	void resize_pipe_compiler(int num_worker_threads = 0);
 	void destroy_pipe_compiler();
 	pipe_compiler* get_pipe_compiler();
 }
@@ -228,7 +227,8 @@ namespace rpcs3
 		seed ^= hash_struct(pipelineProperties.state.ds);
 		seed ^= hash_struct(pipelineProperties.state.rs);
 		seed ^= hash_struct(pipelineProperties.state.ms);
-		seed ^= hash_base(pipelineProperties.state.temp_storage.msaa_sample_mask);
+		if (pipelineProperties.state.ms.rasterizationSamples != VK_SAMPLE_COUNT_1_BIT)
+			seed ^= hash_base(pipelineProperties.state.temp_storage.msaa_sample_mask);
 
 		// Do not compare pointers to memory!
 		VkPipelineColorBlendStateCreateInfo tmp;

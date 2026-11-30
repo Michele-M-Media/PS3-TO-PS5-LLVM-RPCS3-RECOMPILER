@@ -34,6 +34,7 @@ The package uses the RPCS3 icon by default. Pass `--icon0 path/to/icon.png` to f
 - The native pad handler maps DualSense accelerometer and gyro samples to PS3 Sixaxis channels when the system exposes the motion API. Buttons and sticks remain available on systems where that API is absent. Guest support determines when the sensors and rumble are used.
 - Add `--spu-hybrid` to keep LLVM SPU preparation and allow AsmJit to handle live SPU cache misses. The persistent caches remain local. Shader warmup prepares known Vulkan pipeline variants in parallel within a bounded queue. Scenes with previously unseen shader states can still need runtime compilation.
 - Use `--spu-async` for the experimental PS5 background SPU profile with the LLVM decoder. A new block starts in the x86-64 interpreter tier while a single low-priority LLVM worker builds the optimized block. The runtime records the first queued block and the first successful handoff under `SPU background JIT`. This option applies to both graphics profiles. The Android implementation inspired this workflow. [ARMSX3 background SPU compilation](https://github.com/ARMSX2/ARMSX3/commit/ab79c1ecef2686acd065a59a31fe655e4758ca42)
+- On a local test title, add `ppu-llvm-guard.enable` beside `eboot.bin` to opt into guarded regeneration of modified PPU LLVM modules. The runtime waits for a consistent view of guest code before publishing a new generation. Add `spu-llvm-isolate.enable` to opt into the separate SPU LLVM worker. The worker allows the guest to continue through the fallback while compilation recovers. Validate each option on the target title before selecting it as part of a profile.
 
 The standard GPU profile is the default. To select a separate display or graphics profile explicitly, place `ps5-pro.enable` alongside `rpcs3-recompiler-pro.yml` in the title folder. This is a manual choice. Use the same frame-limit and display metadata settings if you want the same refresh behavior in both profiles.
 
@@ -69,14 +70,13 @@ Build from that checkout. Pass `--update-bin local/title-update/UPDATE.BIN` to t
 
 This repository contains source changes for the native runtime. Build the target dependencies first using their pinned revisions in [graphics-dependencies.json](graphics-dependencies.json). The PS5 configuration expects a native LLVM toolchain, Qt, FFmpeg, Vulkan/RADV, and their PS5 paths. The options and expected paths are recorded in the platform patch and checked by CMake.
 
-Apply [the RADV and VideoOut patch](patches/mesa-videoout.patch) to the pinned PS5 Mesa checkout before building the driver archive. The patch includes display ownership handoff and handles the idle period of a VRR display before the first flip. It also updates queue dispatch and synchronization. Commit the patch locally because the driver builder reads the Mesa sources from a Git revision. With `PS5_Mesa` next to `PS5_Vulkan`, run the following commands after configuring the upstream prerequisites. [PS5 Vulkan RADV build](https://github.com/mihawk-99/PS5_Vulkan/blob/ace98a99460c95a8d2821a9e33935c7b71070f7f/tools/build-radv.sh)
+Apply [the RADV and VideoOut patch](patches/mesa-videoout.patch) to the pinned PS5 Mesa checkout before building the driver archive. The patch preserves display handoff and VRR idle handling and updates queue dispatch, completion tracking and exact occlusion report handling. Commit the patch locally so the driver builder uses the right sources and embeds the resulting revision in the cache identity. With `PS5_Mesa` next to `PS5_Vulkan`, run the following commands after configuring the upstream prerequisites. [PS5 Vulkan RADV build](https://github.com/mihawk-99/PS5_Vulkan/blob/7f492b4c6f67a4e8c8c67a4272cfeef22abea9cc/tools/build-radv.sh)
 
 ```sh
-git -C PS5_Mesa checkout 1ba9874f478657ccf6da72ce55f0260164cc0bd0
-git -C PS5_Mesa apply /path/to/recompiler/patches/mesa-videoout.patch
-git -C PS5_Mesa add src/amd/vulkan/winsys/ps5 src/vulkan/wsi src/util/ps5-cond-wait.h
+git -C PS5_Mesa checkout 75238ae4db3249803df3deeba47340f6de27962e
+git -C PS5_Mesa apply --index /path/to/recompiler/patches/mesa-videoout.patch
 git -C PS5_Mesa commit -m "Apply PS5 RADV and VideoOut runtime changes"
-PS5_MESA_REVISION="$(git -C PS5_Mesa rev-parse HEAD)" \
+PS5_MESA_FORK="$PWD/PS5_Mesa" PS5_MESA_REVISION="$(git -C PS5_Mesa rev-parse HEAD)" \
   bash PS5_Vulkan/tools/build-radv.sh release
 ```
 
@@ -86,9 +86,9 @@ For the native LLVM build, use [PS5_LLVM](https://github.com/lavavex/PS5_LLVM/tr
 
 ```sh
 git clone https://github.com/RPCS3/rpcs3.git rpcs3
-git -C rpcs3 checkout ca3e5b268efae904eb9c4c2c97fd62aac980d377
-git -C rpcs3 submodule update --init --recursive
+git -C rpcs3 checkout 0ba0a70b549ff1377f1a93a22c8703a129d123b8
 python tools/apply_overlay.py rpcs3
+git -C rpcs3 submodule update --init --recursive
 cmake -S rpcs3 -B build/ps5 -G Ninja \
   -DCMAKE_TOOLCHAIN_FILE="$PWD/rpcs3/ps5/toolchain.cmake" \
   -DRPCS3_RECOMPILER=ON \
@@ -98,6 +98,8 @@ cmake --build build/ps5 --target rpcs3
 ```
 
 Pass the native ELF to the application packaging tools provided by your target environment. Use the resulting `eboot.bin` with the staging command above.
+
+The overlay stages the native patch and the zstd 1.6.0 submodule pin in the local RPCS3 index. Run the submodule step after applying it so the checkout uses that pin.
 
 ### Firmware 4.xx compatibility
 

@@ -10,10 +10,14 @@
 #include "util/asm.hpp"
 #include "Crypto/unzip.h"
 
+#include <bit>
 #include <charconv>
+#include <new>
 
 #if defined(__APPLE__)
 #include <pthread.h>
+#elif defined(ANDROID)
+#include "util/cctype.hpp"
 #endif
 
 LOG_CHANNEL(jit_log, "JIT");
@@ -50,6 +54,17 @@ extern "C" void recompiler_llvm_setup_step(const char* step)
 #include "llvm/ExecutionEngine/JITEventListener.h"
 #include "llvm/Object/ObjectFile.h"
 #include "llvm/Object/SymbolSize.h"
+#if defined(ARCH_X64) && (defined(RPCS3_PS5) || (defined(__linux__) && !defined(__ANDROID__)))
+#include "JITLLVMRemote.h"
+#include <llvm-c/Core.h>
+#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/BinaryFormat/ELF.h"
+#include "llvm/IR/LegacyPassManager.h"
+#include "llvm/IR/Constants.h"
+#include "llvm/IR/InlineAsm.h"
+#include "llvm/IR/Instructions.h"
+#include "llvm/Target/TargetMachine.h"
+#endif
 #ifdef _MSC_VER
 #pragma warning(pop)
 #else
@@ -222,6 +237,10 @@ struct JITAnnouncer : llvm::JITEventListener
 	}
 };
 
+#ifndef __PROSPERO__
+static atomic_t<usz> s_min_memory_reserve_addr = u64{128} << 32;
+#endif
+
 // Simple memory manager
 struct MemoryManager1 : llvm::RTDyldMemoryManager
 {
@@ -230,6 +249,7 @@ struct MemoryManager1 : llvm::RTDyldMemoryManager
 
 	// Allocation unit (2M)
 	static constexpr u64 c_page_size = 2 * 1024 * 1024;
+	const u64 m_section_size;
 
 	// Reserve 256 MiB blocks
 	void* m_code_mems = nullptr;
@@ -244,15 +264,31 @@ struct MemoryManager1 : llvm::RTDyldMemoryManager
 	// May be a memory container internally
 	std::function<u64(const std::string&)> m_symbols_cement;
 
-	MemoryManager1(std::function<u64(const std::string&)> symbols_cement = {}) noexcept
-		: m_symbols_cement(std::move(symbols_cement))
+	MemoryManager1(std::function<u64(const std::string&)> symbols_cement = {}, bool recoverable_private = false) noexcept
+		: m_section_size(recoverable_private ? c_page_size : c_max_size)
+		, m_symbols_cement(std::move(symbols_cement))
 	{
-		auto ptr = ensure(reinterpret_cast<u8*>(utils::memory_reserve(c_max_size * 3, true)), "JIT memory manager: out of address space");
+		u8* ptr = nullptr;
+		if (recoverable_private)
+		{
+			ptr = static_cast<u8*>(utils::memory_reserve(m_section_size * 3, true));
+			if (!ptr)
+				return;
+		}
+		else
+		{
+#ifdef __PROSPERO__
+			ptr = ensure(static_cast<u8*>(utils::memory_reserve(m_section_size * 3, true)), "JIT memory manager: out of address space");
+#else
+			// Reserve in advancing memory to prevent reuse of address space, see jit_announce.
+			while (!ptr)
+			{
+				ptr = static_cast<u8*>(utils::memory_reserve(m_section_size * 3, reinterpret_cast<void*>(s_min_memory_reserve_addr.fetch_add(m_section_size * 3)), false, true));
+			}
+#endif
+		}
 		m_code_mems = ptr;
-		// ptr += c_max_size;
-		// m_data_ro_mems = ptr;
-		 ptr += c_max_size;
-		m_data_rw_mems = ptr;
+		m_data_rw_mems = ptr + m_section_size;
 	}
 
 	MemoryManager1(const MemoryManager1&) = delete;
@@ -261,12 +297,8 @@ struct MemoryManager1 : llvm::RTDyldMemoryManager
 
 	~MemoryManager1() override
 	{
-		// Hack: don't release to prevent reuse of address space, see jit_announce
-		// constexpr auto how_much = [](u64 pos) { return utils::align(pos, pos < c_page_size ? c_page_size / 4 : c_page_size); };
-		// utils::memory_decommit(m_code_mems, how_much(code_ptr));
-		// utils::memory_decommit(m_data_ro_mems, how_much(data_ro_ptr));
-		// utils::memory_decommit(m_data_rw_mems, how_much(data_rw_ptr));
-		utils::memory_decommit(m_code_mems, c_max_size * 3, true);
+		if (m_code_mems)
+			utils::memory_release(m_code_mems, m_section_size * 3);
 	}
 
 	llvm::JITSymbol findSymbol(const std::string& name) override
@@ -294,10 +326,10 @@ struct MemoryManager1 : llvm::RTDyldMemoryManager
 	u8* allocate(u64& alloc_pos, void* block, uptr size, u64 align, utils::protection prot)
 	{
 		align = align ? align : 16;
- 
+
 		const u64 sizea = utils::align(size, align);
 
-		if (!size || align > c_page_size || sizea > c_max_size || sizea < size)
+		if (!size || !std::has_single_bit(align) || align > c_page_size || sizea > m_section_size || sizea < size)
 		{
 			jit_log.fatal("Unsupported size/alignment (size=0x%x, align=0x%x)", size, align);
 			return nullptr;
@@ -305,26 +337,13 @@ struct MemoryManager1 : llvm::RTDyldMemoryManager
 
 		u64 oldp = alloc_pos;
 
-		u64 olda = utils::align(oldp, align);
-
-		ensure(olda >= oldp);
-		ensure(olda < ~sizea);
-
-		u64 newp = olda + sizea;
-
-		if ((newp - 1) / c_max_size != (oldp - 1) / c_max_size)
+		const u64 olda = utils::align(oldp, align);
+		if (oldp > m_section_size || olda > m_section_size || sizea > m_section_size - olda)
 		{
-			constexpr usz num_of_allocations = 1;
-
-			if ((newp - 1) / c_max_size > num_of_allocations)
-			{
-				// Allocating more than one region does not work for relocations, needs more robust solution
-				fmt::throw_exception("Out of memory (size=0x%x, align=0x%x)", size, align);
-			}
+			fmt::throw_exception("Out of JIT section memory (size=0x%x, align=0x%x)", size, align);
 		}
 
-		// Update allocation counter
-		alloc_pos = newp;
+		const u64 newp = olda + sizea;
 
 		constexpr usz page_quarter = c_page_size / 4;
 
@@ -333,7 +352,7 @@ struct MemoryManager1 : llvm::RTDyldMemoryManager
 		{
 			const u64 pagea = utils::align(oldp, page_quarter);
 			const u64 psize = utils::align(std::min(newp, c_page_size) - pagea, page_quarter);
-			utils::memory_commit(reinterpret_cast<u8*>(block) + (pagea % c_max_size), psize, prot);
+			utils::memory_commit(static_cast<u8*>(block) + pagea, psize, prot);
 
 			// Advance
 			oldp = pagea + psize;
@@ -344,10 +363,11 @@ struct MemoryManager1 : llvm::RTDyldMemoryManager
 			// Allocate pages on demand
 			const u64 pagea = utils::align(oldp, c_page_size);
 			const u64 psize = utils::align(newp - pagea, c_page_size);
-			utils::memory_commit(reinterpret_cast<u8*>(block) + (pagea % c_max_size), psize, prot);
+			utils::memory_commit(static_cast<u8*>(block) + pagea, psize, prot);
 		}
 
-		return reinterpret_cast<u8*>(block) + (olda % c_max_size);
+		alloc_pos = newp;
+		return static_cast<u8*>(block) + olda;
 	}
 
 	u8* allocateCodeSection(uptr size, uint align, uint /*sec_id*/, llvm::StringRef /*sec_name*/) override
@@ -509,21 +529,36 @@ public:
 		{
 			const std::vector<u8> cached_data = cached.to_vector<u8>();
 
-			if (cached_data.empty()) [[unlikely]]
+			if (cached_data.size() < 18) [[unlikely]] // gzip header + trailer
 			{
 				return nullptr;
 			}
 
-			const std::vector<u8> out = unzip(cached_data);
+			std::unique_ptr<llvm::WritableMemoryBuffer> buf;
 
-			if (out.empty())
+			// Get out size from trailer
+			const u32 out_size = read_from_ptr<u32>(cached_data, cached_data.size() - 4);
+			if (out_size != 0 && out_size <= cached_data.size() * 1032) // Check for impossible sizes
 			{
-				jit_log.error("LLVM: Failed to unzip module: '%s'", path);
-				return nullptr;
+				buf = llvm::WritableMemoryBuffer::getNewUninitMemBuffer(out_size);
 			}
 
-			auto buf = llvm::WritableMemoryBuffer::getNewUninitMemBuffer(out.size());
-			std::memcpy(buf->getBufferStart(), out.data(), out.size());
+			if (!buf || !unzip(cached_data.data(), cached_data.size(), reinterpret_cast<u8*>(buf->getBufferStart()), out_size))
+			{
+				jit_log.error("LLVM: Failed to unzip module directly into the buffer: '%s'", path);
+
+				// Try again with old unzip method
+				const std::vector<u8> out = unzip(cached_data);
+				if (out.empty())
+				{
+					jit_log.error("LLVM: Failed to unzip module: '%s'", path);
+					return nullptr;
+				}
+
+				buf = llvm::WritableMemoryBuffer::getNewUninitMemBuffer(out.size());
+				std::memcpy(buf->getBufferStart(), out.data(), out.size());
+			}
+
 			return buf;
 		}
 
@@ -688,6 +723,21 @@ bool jit_compiler::add_sub_disk_space(ssz space)
 }
 
 jit_compiler::jit_compiler(const std::unordered_map<std::string, u64>& _link, std::string_view _cpu, u32 flags, std::function<u64(const std::string&)> symbols_cement) noexcept
+	: jit_compiler(_link, _cpu, flags, std::move(symbols_cement), init_mode::ordinary)
+{
+}
+
+std::unique_ptr<jit_compiler> jit_compiler::create_private(std::string_view cpu)
+{
+	auto jit = std::unique_ptr<jit_compiler>(new (std::nothrow) jit_compiler({}, cpu, 1, {}, init_mode::private_leaf));
+	if (jit && jit->m_engine)
+		return jit;
+
+	return {};
+}
+
+jit_compiler::jit_compiler(const std::unordered_map<std::string, u64>& _link, std::string_view _cpu, u32 flags,
+	std::function<u64(const std::string&)> symbols_cement, init_mode mode)
 	: m_context(new llvm::LLVMContext)
 	, m_cpu(cpu(_cpu))
 {
@@ -727,7 +777,13 @@ if (flags & 0x1)
 		// Auxiliary JIT (does not use custom memory manager, only writes the objects)
 		if (flags & 0x1)
 		{
-			mem = std::make_unique<MemoryManager1>(std::move(symbols_cement));
+			auto private_memory = std::make_unique<MemoryManager1>(std::move(symbols_cement), mode == init_mode::private_leaf);
+			if (!private_memory->m_code_mems)
+			{
+				jit_log.warning("LLVM: could not reserve virtual memory for a private leaf engine");
+				return;
+			}
+			mem = std::move(private_memory);
 		}
 		else
 		{
@@ -743,7 +799,8 @@ if (flags & 0x1)
 	std::vector<std::string> attributes;
 
 #if defined(ARCH_ARM64)
-	if (utils::has_sha3())
+	// LLVM groups FEAT_SHA3 and FEAT_SHA512 under the same target feature
+	if (utils::has_sha512() && utils::has_sha3())
 		attributes.push_back("+sha3");
 	else
 		attributes.push_back("-sha3");
@@ -802,12 +859,24 @@ if (flags & 0x1)
 		if (flags & 0x1)
 			jit_log.notice("PS5 LLVM stage: target selection returned (target=%s)", target ? "present" : "absent");
 #endif
-		m_engine.reset(builder.create(target));
+		if (target || mode == init_mode::ordinary)
+			m_engine.reset(builder.create(target));
 	}
 #ifdef RPCS3_PS5
 	if (flags & 0x1)
 		jit_log.notice("PS5 LLVM stage: engine creation returned");
 #endif
+
+	if (!m_engine)
+	{
+		if (mode == init_mode::private_leaf)
+		{
+			jit_log.warning("LLVM: failed to create a private leaf engine: %s", result);
+			return;
+		}
+
+		fmt::throw_exception("LLVM: Failed to create ExecutionEngine: %s", result);
+	}
 
 	if (!_link.empty())
 	{
@@ -821,11 +890,6 @@ if (flags & 0x1)
 	{
 		m_engine->RegisterJITEventListener(llvm::JITEventListener::createIntelJITEventListener());
 		m_engine->RegisterJITEventListener(new JITAnnouncer);
-	}
-
-	if (!m_engine)
-	{
-		fmt::throw_exception("LLVM: Failed to create ExecutionEngine: %s", result);
 	}
 
 	fs::device_stat stats{};
@@ -852,6 +916,225 @@ jit_compiler::~jit_compiler() noexcept
 {
 }
 
+#if defined(ARCH_X64) && (defined(RPCS3_PS5) || (defined(__linux__) && !defined(__ANDROID__)))
+std::string jit_compiler::spu_isolated_helper()
+{
+	const char* root = std::getenv("RPCS3_PS5_APP_ROOT");
+	if (!root || !*root || !fs::is_file(std::string(root) + "/spu-llvm-isolate.enable"))
+		return {};
+	return std::string(root) + "/spu-llvm-emitter.elf";
+}
+
+static bool transportable_constant(const llvm::Value* value, llvm::SmallPtrSetImpl<const llvm::Value*>& seen)
+{
+	if (llvm::isa<llvm::InlineAsm>(value))
+		return false;
+	const auto* constant = llvm::dyn_cast<llvm::Constant>(value);
+	if (!constant || llvm::isa<llvm::GlobalValue>(constant) || !seen.insert(value).second)
+		return true;
+	// Non-null literal addresses belong to one process only. Null and dynamic
+	// guest addresses are handled by the original lowering.
+	if (const auto* expr = llvm::dyn_cast<llvm::ConstantExpr>(constant); expr && expr->getOpcode() == llvm::Instruction::IntToPtr)
+		return expr->isNullValue();
+	for (const auto& operand : constant->operands())
+	{
+		if (!transportable_constant(operand.get(), seen))
+			return false;
+	}
+	return true;
+}
+
+static bool transportable_module(const llvm::Module& module, bool startup)
+{
+	if (!module.getModuleInlineAsm().empty())
+		return false;
+	llvm::SmallPtrSet<const llvm::Value*, 32> seen;
+	for (const auto& global : module.globals())
+	{
+		if (global.hasInitializer() && !transportable_constant(global.getInitializer(), seen))
+			return false;
+	}
+	for (const auto& function : module)
+	{
+		for (const auto& block : function)
+		{
+			for (const auto& instruction : block)
+			{
+				if (llvm::isa<llvm::IntToPtrInst>(instruction) && llvm::isa<llvm::Constant>(instruction.getOperand(0))
+					&& !llvm::cast<llvm::Constant>(instruction.getOperand(0))->isNullValue())
+					return false;
+				for (const auto& operand : instruction.operands())
+				{
+					if (const auto* code = llvm::dyn_cast<llvm::InlineAsm>(operand.get()))
+					{
+						// The x64 startup interpreter uses only the original GHC return thunk.
+						const auto* call = llvm::dyn_cast<llvm::CallInst>(&instruction);
+						if (!startup || !call || call->getCalledOperand() != code || call->arg_size()
+							|| function.getCallingConv() != llvm::CallingConv::GHC
+							|| !code->getFunctionType()->getReturnType()->isVoidTy() || code->getFunctionType()->isVarArg()
+							|| code->getAsmString() != "ret" || !code->getConstraintString().empty()
+							|| !code->hasSideEffects() || code->isAlignStack() || code->canThrow()
+							|| code->getDialect() != llvm::InlineAsm::AD_Intel)
+							return false;
+						continue;
+					}
+					if (!transportable_constant(operand.get(), seen))
+						return false;
+				}
+			}
+		}
+	}
+	return true;
+}
+
+std::vector<char> jit_compiler::emit_isolated_spu(llvm::Module& module, llvm::TargetMachine& target, bool startup)
+{
+	if ((startup && module.getName() != "spu_interpreter.obj") || !transportable_module(module, startup))
+		return {};
+
+	llvm::SmallVector<char, 0> object;
+	llvm::raw_svector_ostream stream(object);
+	llvm::legacy::PassManager passes;
+	if (target.addPassesToEmitFile(passes, stream, nullptr, llvm::CodeGenFileType::ObjectFile))
+		return {};
+	passes.run(module);
+	return {object.begin(), object.end()};
+}
+
+bool jit_compiler::link_isolated_spu(std::string_view bytes, std::span<isolated_spu_entry> entries, const std::string& helper,
+	const std::function<u64(std::string_view)>& resolve_symbol, bool (*active)())
+{
+	if (bytes.empty() || bytes.size() > llvm_worker::payload_limit || entries.empty() || entries.front().name.empty()
+		|| entries.size() > llvm_worker::link_entry_limit || !fs::is_file(helper))
+		return false;
+
+	auto buffer = llvm::MemoryBuffer::getMemBufferCopy({bytes.data(), bytes.size()}, entries.front().name);
+	auto parsed = llvm::object::ObjectFile::createObjectFile(*buffer);
+	if (!parsed)
+	{
+		llvm::consumeError(parsed.takeError());
+		return false;
+	}
+	const auto& object = **parsed;
+	if (!object.isELF() || !object.isRelocatableObject() || object.getArch() != llvm::Triple::x86_64 || !object.isLittleEndian())
+		return false;
+	std::vector<bool> found(entries.size());
+	llvm_worker::link_symbols external;
+	for (const auto& symbol : object.symbols())
+	{
+		if (active && !active())
+			return false;
+		auto name = symbol.getName();
+		auto flags = symbol.getFlags();
+		if (!name || !flags)
+		{
+			if (!name) llvm::consumeError(name.takeError());
+			if (!flags) llvm::consumeError(flags.takeError());
+			return false;
+		}
+		if (*flags & llvm::object::SymbolRef::SF_Undefined)
+		{
+			if (name->empty() || name->size() > llvm_worker::settings_limit ||
+				external.size() >= llvm_worker::link_symbol_limit || !external.emplace(name->str(), 0).second)
+				return false;
+		}
+		else
+		{
+			for (usz i = 0; i < entries.size(); i++)
+			{
+				if (entries[i].name.empty() || entries[i].name != std::string_view{name->data(), name->size()})
+					continue;
+				auto type = symbol.getType();
+				auto section = symbol.getSection();
+				auto value = symbol.getAddress();
+				if (!type || !section || !value)
+				{
+					if (!type) llvm::consumeError(type.takeError());
+					if (!section) llvm::consumeError(section.takeError());
+					if (!value) llvm::consumeError(value.takeError());
+					return false;
+				}
+				if (found[i] || *type != llvm::object::SymbolRef::ST_Function || *section == object.section_end()
+					|| !(*section)->isText() || *value < (*section)->getAddress()
+					|| *value - (*section)->getAddress() >= (*section)->getSize())
+					return false;
+				found[i] = true;
+			}
+		}
+	}
+
+	u64 allocation = 0;
+	usz relocations = 0;
+	for (const auto& section : object.sections())
+	{
+		if (section.getSize() > llvm_worker::payload_limit - allocation || section.getAlignment().value() > 0x4000)
+			return false;
+		allocation += section.getSize();
+		for (const auto& relocation : section.relocations())
+		{
+			if (++relocations > 256 * 1024 || (relocations % 256 == 0 && active && !active()))
+				return false;
+			switch (relocation.getType())
+			{
+			case llvm::ELF::R_X86_64_NONE:
+			case llvm::ELF::R_X86_64_64:
+			case llvm::ELF::R_X86_64_PC32:
+			case llvm::ELF::R_X86_64_PLT32:
+			case llvm::ELF::R_X86_64_GOTPCREL:
+			case llvm::ELF::R_X86_64_GOTPCRELX:
+			case llvm::ELF::R_X86_64_REX_GOTPCRELX:
+			case llvm::ELF::R_X86_64_32:
+			case llvm::ELF::R_X86_64_32S:
+				break;
+			default:
+				return false;
+			}
+		}
+	}
+	for (usz i = 0; i < entries.size(); i++)
+	{
+		if (!entries[i].name.empty() && !found[i])
+			return false;
+	}
+	for (auto& [name, address] : external)
+	{
+		if (active && !active())
+			return false;
+		address = resolve_symbol(name);
+		// Runtime helpers emitted by the backend, not declarations from RPCS3.
+		if (!address && (name == "memcpy" || name == "memmove" || name == "memset" || name == "memcmp"))
+			address = llvm::RTDyldMemoryManager::getSymbolAddressInProcess(name);
+		if (!address)
+		{
+			jit_log.warning("SPU isolated LLVM: unresolved object symbol '%s'", name);
+			return false;
+		}
+	}
+	std::vector<std::string_view> names;
+	names.reserve(entries.size());
+	for (const auto& entry : entries)
+		names.push_back(entry.name);
+	std::vector<std::uint64_t> addresses(entries.size());
+	unsigned major = 0, minor = 0, patch = 0;
+	LLVMGetVersion(&major, &minor, &patch);
+	const llvm_worker::target target{{}, {}, {}, major, minor, patch};
+	const auto linked = llvm_worker::relocate(helper.c_str(), bytes, external, names,
+		addresses, target, [](auto size, auto alignment, bool code) -> void*
+		{
+			return jit_runtime::alloc(size, alignment, code);
+		}, std::chrono::seconds(2), active);
+	if (linked != llvm_worker::result_code::ok)
+	{
+		if (linked != llvm_worker::result_code::busy && linked != llvm_worker::result_code::cancelled)
+			jit_log.warning("SPU isolated LLVM: relocation rejected (stage=%u)", static_cast<unsigned>(linked));
+		return false;
+	}
+	for (usz i = 0; i < entries.size(); i++)
+		entries[i].address = addresses[i];
+	return true;
+}
+#endif
+
 void jit_compiler::add(std::unique_ptr<llvm::Module> _module, const std::string& path)
 {
 	ObjectCache cache{path, this};
@@ -877,15 +1160,15 @@ bool jit_compiler::try_add(std::unique_ptr<llvm::Module> _module, const std::str
 	const auto ptr = _module.get();
 	m_engine->addModule(std::move(_module));
 
-	if (!run_recoverable_llvm([&]()
+	const bool compiled = run_recoverable_llvm([&]()
 	{
 		m_engine->generateCodeForModule(ptr);
-	}, error))
+	}, error);
+	m_engine->setObjectCache(nullptr);
+	if (!compiled)
 	{
 		return false;
 	}
-
-	m_engine->setObjectCache(nullptr);
 
 	for (auto& func : ptr->functions())
 	{
@@ -941,35 +1224,54 @@ bool jit_compiler::add(const std::string& path)
 		return false;
 	}
 
-	if (auto object_file = llvm::object::ObjectFile::createObjectFile(*cache))
+	return add(std::move(cache), path);
+}
+
+bool jit_compiler::add(std::unique_ptr<llvm::MemoryBuffer> object, const std::string& path)
+{
+	if (!object)
 	{
-		m_engine->addObjectFile(llvm::object::OwningBinary<llvm::object::ObjectFile>(std::move(*object_file), std::move(cache)));
+		jit_log.error("ObjectCache: Failed to add nullptr object for file. (path='%s')", path);
+		return false;
+	}
+
+	if (auto object_file = llvm::object::ObjectFile::createObjectFile(*object))
+	{
+		m_engine->addObjectFile(llvm::object::OwningBinary<llvm::object::ObjectFile>(std::move(*object_file), std::move(object)));
 		jit_log.trace("ObjectCache: Successfully added %s", path);
 		return true;
 	}
 	else
 	{
-		jit_log.error("ObjectCache: Adding failed: %s", path);
+		jit_log.error("ObjectCache: Adding failed: %s (%s)", path, llvm::toString(object_file.takeError()));
 		return false;
 	}
 }
 
-bool jit_compiler::check(const std::string& path)
+std::unique_ptr<llvm::MemoryBuffer> jit_compiler::load_object(const std::string& path)
 {
 	if (auto cache = ObjectCache::load(path))
 	{
 		if (auto object_file = llvm::object::ObjectFile::createObjectFile(*cache))
 		{
-			return true;
+			return cache;
+		}
+		else
+		{
+			llvm::consumeError(object_file.takeError());
 		}
 
-		if (fs::remove_file(path))
+		// Remove cached and uncached file
+		const bool removed_gz = fs::remove_file(path + ".gz");
+		const bool removed = fs::remove_file(path);
+
+		if (removed_gz || removed)
 		{
 			jit_log.error("ObjectCache: Removed damaged file: %s", path);
 		}
 	}
 
-	return false;
+	return nullptr;
 }
 
 void jit_compiler::update_global_mapping(const std::string& name, u64 addr)
@@ -1070,7 +1372,7 @@ const char * fallback_cpu_detection()
 			return "cortex-a78";
 		}
 
-		std::transform(result.begin(), result.end(), result.begin(), ::tolower);
+		std::transform(result.begin(), result.end(), result.begin(), utils::tolower<char>);
 		return result;
 	}();
 

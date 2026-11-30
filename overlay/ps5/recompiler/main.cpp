@@ -1,15 +1,18 @@
 #include "stdafx.h"
 #include "main_application.h"
 #include "Emu/System.h"
+#include "Emu/emu_callbacks.h"
+#include "Emu/system_config.h"
 #include "Emu/IdManager.h"
 #include "Emu/Audio/audio_utils.h"
-#include "Emu/RSX/VK/VKGSRender.h"
+#include "Emu/RSX/Core/RSXRendererFactory.h"
 #include "Emu/Io/Null/null_camera_handler.h"
 #include "Emu/Io/Null/null_music_handler.h"
 #include "Emu/Cell/Modules/cellMsgDialog.h"
 #include "Emu/Cell/Modules/cellOskDialog.h"
 #include "Emu/Cell/Modules/cellSaveData.h"
 #include "Emu/Cell/Modules/sceNpTrophy.h"
+#include "Emu/Cell/recompiler_spu_async.h"
 #include "Emu/Cell/ErrorCodes.h"
 #include "Emu/RSX/Overlays/overlay_manager.h"
 #include "Emu/RSX/Overlays/overlay_trophy_notification.h"
@@ -122,16 +125,17 @@ public:
     }
 
     QThread* get_thread() override { return thread(); }
-    bool Init() override;
+    void Init() override;
 
 private:
     std::deque<std::unique_ptr<QSoundEffect>> m_sound_effects;
 };
 
-bool recompiler_title_application::Init()
+void recompiler_title_application::Init()
 {
     std::setlocale(LC_NUMERIC,"C");
-    EmuCallbacks callbacks = CreateCallbacks();
+    main_application::create_callbacks();
+    auto& callbacks = g_emu_callbacks;
     callbacks.call_from_main_thread = [this](std::function<void()> fn, atomic_t<u32>* wake)
     {
         auto call = [fn=std::move(fn),wake]() { fn(); if(wake) { *wake=true; wake->notify_one(); } };
@@ -152,7 +156,7 @@ bool recompiler_title_application::Init()
         const char* target = g_cfg.video.frame_limit == frame_limit_type::_120 ? "119880" : "60000";
         if (::setenv("RPCS3_PS5_DISPLAY_TARGET_MILLIHZ", target, 1) != 0)
             sys_log.warning("RECOMPILER_DISPLAY_MODE: unable to apply profile target %s mHz", target);
-        g_fxo->init<rsx::thread,named_thread<VKGSRender>>(ar);
+        rsx::create_render_thread(ar);
     };
     callbacks.get_gs_frame = [this]() -> std::unique_ptr<GSFrameBase>
     {
@@ -174,6 +178,10 @@ bool recompiler_title_application::Init()
     callbacks.close_gs_frame = [this]()
     {
         if(m_game_window) { m_game_window->ignore_stop_events(); delete m_game_window; m_game_window=nullptr; }
+    };
+    callbacks.replace_gs_frame = []() -> std::unique_ptr<GSFrameBase>
+    {
+        report_fatal_error("Native title renderer cannot be changed during gameplay", false, false);
     };
     callbacks.get_camera_handler = []() -> std::shared_ptr<camera_handler_base>
     {
@@ -266,9 +274,7 @@ bool recompiler_title_application::Init()
     // Configuration is a required, verified local per-title file. No online
     // compatibility database, account UI or generic game browser is consulted.
     callbacks.get_database_config = [](const std::string&){return std::string();};
-    Emu.SetCallbacks(std::move(callbacks));
     InitializeEmulator("00000001",false,false);
-    return true;
 }
 
 // libSceSystemService is already a standard import of the title runtime.
@@ -313,10 +319,46 @@ static void configure_radv_cache(const char* data)
         std::fputs("RECOMPILER_RADV_CACHE: setting cache directory failed\n", stderr);
 }
 
-int main()
+static bool configure_ppu_profile(const std::string& config, bool coherent, bool guarded_llvm)
 {
+    if ((coherent && guarded_llvm) || ::unsetenv("RPCS3_PPU_COHERENT") != 0
+        || ::unsetenv("RPCS3_PPU_LLVM_GUARD") != 0)
+        return false;
+    if (!coherent && !guarded_llvm)
+        return true;
+
+    const fs::file source(config);
+    if (!source)
+        return false;
+    const auto [profile, error] = yaml_load(source.to_string());
+    if (!error.empty() || !profile.IsMap())
+        return false;
+    const auto core = profile["Core"];
+    if (!core || !core.IsMap())
+        return false;
+    const auto decoder = core["PPU Decoder"];
+    const char* expected = coherent ? "Interpreter (static)" : "Recompiler (LLVM)";
+    return decoder && decoder.IsScalar() && decoder.Scalar() == expected
+        && ::setenv(coherent ? "RPCS3_PPU_COHERENT" : "RPCS3_PPU_LLVM_GUARD", "1", 1) == 0;
+}
+
+#if defined(LLVM_AVAILABLE) && defined(ARCH_X64)
+int spu_llvm_translate_worker_main();
+void spu_llvm_set_translate_executable(const char* path);
+#endif
+
+int main([[maybe_unused]] int host_argc, [[maybe_unused]] char** host_argv)
+{
+#if defined(LLVM_AVAILABLE) && defined(ARCH_X64)
+    if (host_argc > 1 && std::strcmp(host_argv[1], "--spu-llvm-translate-worker") == 0)
+        return host_argc == 2 ? spu_llvm_translate_worker_main() : 2;
+#endif
+
     rpcs3::ps5::initialize_qt_platform();
     rpcs3::ps5::initialize_core_paths();
+#if defined(LLVM_AVAILABLE) && defined(ARCH_X64)
+    spu_llvm_set_translate_executable(host_argc > 0 ? host_argv[0] : nullptr);
+#endif
     const char* data=std::getenv("RPCS3_PS5_DATA_ROOT");
     const char* app=std::getenv("RPCS3_PS5_APP_ROOT");
     if (!data || !app) return 67;
@@ -331,7 +373,22 @@ int main()
     const bool pro_profile = fs::is_file(std::string(app) + "/ps5-pro.enable");
     const std::string config = std::string(app) + (pro_profile ? "/rpcs3-recompiler-pro.yml" : "/rpcs3-recompiler.yml");
     if(!fs::is_file(game) || !fs::is_file(config)) return 64;
+    const bool coherent_ppu = fs::is_file(std::string(app) + "/ppu-coherent.enable");
+    const bool guarded_llvm = fs::is_file(std::string(app) + "/ppu-llvm-guard.enable");
+    if (!configure_ppu_profile(config, coherent_ppu, guarded_llvm))
+    {
+        std::fprintf(stderr, "RECOMPILER_PPU_PROFILE: profile rejected path=%s coherent=%d llvm_guard=%d\n",
+            config.c_str(), coherent_ppu, guarded_llvm);
+        return 78;
+    }
+    std::fprintf(stderr, "RECOMPILER_PPU_PROFILE: coherent=%d llvm_guard=%d profile=%s\n",
+        coherent_ppu, guarded_llvm, config.c_str());
     std::fprintf(stderr, "RECOMPILER_GRAPHICS_PROFILE: %s\n", pro_profile ? "pro" : "base");
+    using recompiler::spu_async::mode;
+    const auto spu_mode = recompiler::spu_async::ps5_mode();
+    const char* spu_policy = spu_mode == mode::background ? "background" :
+        spu_mode == mode::hybrid ? "hybrid" : "standard";
+    std::fprintf(stderr, "RECOMPILER_SPU_PROFILE: policy=%s profile=%s\n", spu_policy, config.c_str());
     fs::file lock(fs::get_cache_dir()+"recompiler-core.lock",fs::rewrite+fs::lock);
     if (!lock) return 72;
     const auto cleanup = recompiler_cache_cleanup::run(app, data, [&]
@@ -367,7 +424,7 @@ int main()
     memory_stage("qt_begin");
     recompiler_title_application title(argc,argv);
     memory_stage("qt_ready");
-    if(!title.Init()) return 73;
+    title.Init();
 #if __has_include("recompiler_title_update_manifest.h")
     if (!recompiler_title_update::apply(app, data, sys_log))
         return 75;

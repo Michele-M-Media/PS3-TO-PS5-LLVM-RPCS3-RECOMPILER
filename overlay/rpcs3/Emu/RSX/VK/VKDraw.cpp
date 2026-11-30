@@ -1,14 +1,25 @@
 #include "stdafx.h"
 #include "../Common/BufferUtils.h"
+#include "../Common/recompiler_draw_setup.h"
 #include "../Program/GLSLCommon.h"
 #include "../rsx_methods.h"
 
 #include "VKAsyncScheduler.h"
 #include "VKGSRender.h"
+#include "recompiler_conditional_state.h"
 #include "recompiler_dynamic_pipeline.h"
+#ifdef RPCS3_PS5
+#include "recompiler_queue_timing.h"
+#include "recompiler_shader_timing.h"
+#endif
+#include "recompiler_texture_retry.h"
 #include "vkutils/buffer_object.h"
 #include "vkutils/chip_class.h"
 #include <vulkan/vulkan_core.h>
+
+#include "Emu/RSX/NV47/HW/context_accessors.define.h"
+
+namespace setup_timing = rsx::draw_setup_timing;
 
 namespace vk
 {
@@ -148,7 +159,14 @@ VkRenderPass VKGSRender::get_render_pass()
 void VKGSRender::invalidate_render_pass()
 {
 	// Regenerate renderpass key for the next draw call
-	if (const auto key = vk::get_renderpass_key(m_fbo_images, m_current_renderpass_key);
+	std::vector<u8> input_attachments{};
+	if (m_ctx->program.fragment_program.ctrl & RSX_SHADER_CONTROL_PROGRAMMABLE_BLENDING)
+	{
+		input_attachments.resize(m_draw_buffers.size());
+		std::iota(input_attachments.begin(), input_attachments.end(), 0);
+	}
+
+	if (const auto key = vk::get_renderpass_key(m_fbo_images, m_current_renderpass_key, input_attachments);
 		key != m_current_renderpass_key)
 	{
 		m_current_renderpass_key = key;
@@ -158,60 +176,95 @@ void VKGSRender::invalidate_render_pass()
 
 void VKGSRender::update_draw_state()
 {
+#ifdef RPCS3_PS5
+	// emit_geometry previously restarted the shared timer here, dropping the
+	// interval after vertex upload up to the pipeline and descriptor bind.
+	setup_timing::record<&setup_timing::interval::before_state>(m_profiler.duration());
+#else
 	m_profiler.start();
+#endif
+
+	const auto& raster = m_ctx->draw_state.raster;
+	const auto& depth_stencil = m_ctx->draw_state.depth_stencil;
+	const auto& blend = m_ctx->draw_state.blend;
 
 	// Update conditional dynamic state
-	if (rsx::method_registers.current_draw_clause.primitive >= rsx::primitive_type::points &&   // AMD/AMDVLK driver does not like it if you render points without setting line width for some reason
-		rsx::method_registers.current_draw_clause.primitive <= rsx::primitive_type::line_strip)
+	if (REGS(m_ctx)->current_draw_clause.primitive >= rsx::primitive_type::points &&   // AMD/AMDVLK driver does not like it if you render points without setting line width for some reason
+		REGS(m_ctx)->current_draw_clause.primitive <= rsx::primitive_type::line_strip)
 	{
 		const float actual_line_width =
-			m_device->get_wide_lines_support() ? rsx::method_registers.line_width() * resolution_scaling_config.scale_factor() : 1.f;
+			m_device->get_wide_lines_support() ? raster.line_width * RSX(m_ctx)->resolution_scaling_config.scale_factor() : 1.f;
 		vkCmdSetLineWidth(*m_current_command_buffer, actual_line_width);
 	}
 
-	if (rsx::method_registers.blend_enabled())
+	static thread_local vk::conditional_draw_state recording;
+	const auto invalidation_bits = vk::command_buffer::cb_reload_dynamic_state | vk::command_buffer::cb_invalidate_conditional_state;
+	recording.prepare(m_current_command_buffer, (m_current_command_buffer->flags & invalidation_bits) != 0);
+	m_current_command_buffer->flags &= ~vk::command_buffer::cb_invalidate_conditional_state;
+	unsigned requested = 0, emitted = 0;
+	if (blend.enable_mask)
 	{
-		// Update blend constants
-		auto blend_colors = rsx::get_constant_blend_colors();
-		vkCmdSetBlendConstants(*m_current_command_buffer, blend_colors.data());
-	}
-
-	if (rsx::method_registers.stencil_test_enabled())
-	{
-		const bool two_sided_stencil = rsx::method_registers.two_sided_stencil_test_enabled();
-		VkStencilFaceFlags face_flag = (two_sided_stencil) ? VK_STENCIL_FACE_FRONT_BIT : VK_STENCIL_FRONT_AND_BACK;
-
-		vkCmdSetStencilWriteMask(*m_current_command_buffer, face_flag, rsx::method_registers.stencil_mask());
-		vkCmdSetStencilCompareMask(*m_current_command_buffer, face_flag, rsx::method_registers.stencil_func_mask());
-		vkCmdSetStencilReference(*m_current_command_buffer, face_flag, rsx::method_registers.stencil_func_ref());
-
-		if (two_sided_stencil)
+		++requested;
+		if (recording.set_blend(blend.constant_color))
 		{
-			vkCmdSetStencilWriteMask(*m_current_command_buffer, VK_STENCIL_FACE_BACK_BIT, rsx::method_registers.back_stencil_mask());
-			vkCmdSetStencilCompareMask(*m_current_command_buffer, VK_STENCIL_FACE_BACK_BIT, rsx::method_registers.back_stencil_func_mask());
-			vkCmdSetStencilReference(*m_current_command_buffer, VK_STENCIL_FACE_BACK_BIT, rsx::method_registers.back_stencil_func_ref());
+			vkCmdSetBlendConstants(*m_current_command_buffer, blend.constant_color.data());
+			++emitted;
 		}
 	}
+
+	if (depth_stencil.stencil_test_enabled)
+	{
+		const bool two_sided_stencil = depth_stencil.two_sided_stencil_test_enabled;
+		using face = vk::conditional_draw_state::face;
+		const face front{ depth_stencil.front.write_mask, depth_stencil.front.func_mask, depth_stencil.front.func_ref };
+		const face back = two_sided_stencil
+			? face{ depth_stencil.back.write_mask, depth_stencil.back.func_mask, depth_stencil.back.func_ref }
+			: front;
+		const auto changed = recording.set_stencil(front, back);
+		requested += two_sided_stencil ? 6 : 3;
+		const auto emit = [&](VkStencilFaceFlags mask, face value)
+		{
+			vkCmdSetStencilWriteMask(*m_current_command_buffer, mask, value.write_mask);
+			vkCmdSetStencilCompareMask(*m_current_command_buffer, mask, value.func_mask);
+			vkCmdSetStencilReference(*m_current_command_buffer, mask, value.func_ref);
+			emitted += 3;
+		};
+		if (changed && front == back)
+		{
+			emit(VK_STENCIL_FRONT_AND_BACK, front);
+		}
+		else
+		{
+			if (changed & 1) emit(VK_STENCIL_FACE_FRONT_BIT, front);
+			if (changed & 2) emit(VK_STENCIL_FACE_BACK_BIT, back);
+		}
+	}
+#ifdef RPCS3_PS5
+	if (m_profiler.enabled)
+		setup_timing::dynamic_commands(requested, requested - emitted);
+#endif
 
 	// The remaining dynamic state should only be set once and we have signals to enable/disable mid-renderpass
 	if (!(m_current_command_buffer->flags & vk::command_buffer::cb_reload_dynamic_state))
 	{
 		// Dynamic state already set
-		m_frame_stats.setup_time += m_profiler.duration();
+		m_ctx->stats.setup_time += setup_timing::record<&setup_timing::interval::dynamic_state>(m_profiler.duration());
 		return;
 	}
 
-	if (rsx::method_registers.poly_offset_fill_enabled())
+	if (raster.poly_offset_fill_enabled)
 	{
 		// offset_bias is the constant factor, multiplied by the implementation factor R
 		// offst_scale is the slope factor, multiplied by the triangle slope factor M
 		// R is implementation dependent and has to be derived empirically for supported implementations.
 		// Lucky for us, only NVIDIA currently supports fixed-point 24-bit depth buffers.
 
-		const auto polygon_offset_scale = rsx::method_registers.poly_offset_scale();
-		auto polygon_offset_bias = rsx::method_registers.poly_offset_bias();
+		const auto polygon_offset_scale = raster.poly_offset_scale;
+		auto polygon_offset_bias = raster.poly_offset_bias;
 
-		if (m_draw_fbo->depth_format() == VK_FORMAT_D24_UNORM_S8_UINT && is_NVIDIA(vk::get_chip_family()))
+		if (!m_draw_fbo->attachments.empty() &&
+			m_draw_fbo->depth_format() == VK_FORMAT_D24_UNORM_S8_UINT &&
+			is_NVIDIA(vk::get_chip_family()))
 		{
 			// Empirically derived to be 0.5 * (2^24 - 1) for fixed type on Pascal. The same seems to apply for other NVIDIA GPUs.
 			// RSX seems to be using 2^24 - 1 instead making the biases twice as large when using fixed type Z-buffer on NVIDIA.
@@ -231,21 +284,27 @@ void VKGSRender::update_draw_state()
 	if (m_device->get_depth_bounds_support())
 	{
 		f32 bounds_min, bounds_max;
-		if (rsx::method_registers.depth_bounds_test_enabled())
+		if (depth_stencil.depth_bounds_test_enabled)
 		{
-			// Update depth bounds min/max
-			bounds_min = rsx::method_registers.depth_bounds_min();
-			bounds_max = rsx::method_registers.depth_bounds_max();
+			// Update depth bounds min/max, already saturated into the RSX depth format's range by the core
+			bounds_min = depth_stencil.depth_bounds_min;
+			bounds_max = depth_stencil.depth_bounds_max;
 		}
 		else
 		{
 			// Avoid special case where min=max and depth bounds (incorrectly) fails
-			bounds_min = std::min(0.f, rsx::method_registers.clip_min());
-			bounds_max = std::max(1.f, rsx::method_registers.clip_max());
+			bounds_min = std::min(0.f, m_ctx->draw_state.viewport.z_clip_min);
+			bounds_max = std::max(1.f, m_ctx->draw_state.viewport.z_clip_max);
 		}
 
-		if (!m_device->get_unrestricted_depth_range_support())
+		if (!m_config.supports_extended_depth_range)
 		{
+			if (depth_stencil.depth_bounds_test_enabled && RSX(m_ctx)->core().graph().requires_depth_range_emulation()) [[ unlikely ]]
+			{
+				bounds_min = rsx::encode_emulated_depth(bounds_min);
+				bounds_max = rsx::encode_emulated_depth(bounds_max);
+			}
+
 			bounds_min = std::clamp(bounds_min, 0.f, 1.f);
 			bounds_max = std::clamp(bounds_max, 0.f, 1.f);
 		}
@@ -256,22 +315,20 @@ void VKGSRender::update_draw_state()
 	bind_viewport();
 
 	m_current_command_buffer->flags &= ~vk::command_buffer::cb_reload_dynamic_state;
-	m_graphics_state.clear(rsx::pipeline_state::polygon_offset_state_dirty | rsx::pipeline_state::depth_bounds_state_dirty);
-	m_frame_stats.setup_time += m_profiler.duration();
+	m_ctx->stats.setup_time += setup_timing::record<&setup_timing::interval::dynamic_state>(m_profiler.duration());
 }
 
-#include "recompiler_texture_retry.h"
-
-void VKGSRender::load_texture_env()
+rsx::flags32_t VKGSRender::load_texture_env()
 {
 	// A failed fragment upload yields an empty descriptor that does not expire.
 	static thread_local std::array<recompiler_texture::retry, 16> fragment_retries;
 	static thread_local unsigned retry_messages = 0;
 	// Load textures
+	rsx::flags32_t invalidated_programs = 0;
 	bool check_for_cyclic_refs = false;
 	auto check_surface_cache_sampler_valid = [&](auto descriptor, const auto& tex)
 	{
-		if (!m_texture_cache.test_if_descriptor_expired(*m_current_command_buffer, m_rtts, descriptor, tex))
+		if (!res()->texture_cache.test_if_descriptor_expired(*m_current_command_buffer, res()->surface_cache, descriptor, tex))
 		{
 			check_for_cyclic_refs |= descriptor->is_cyclic_reference;
 			return true;
@@ -289,35 +346,34 @@ void VKGSRender::load_texture_env()
 
 	std::lock_guard lock(m_sampler_mutex);
 
-	for (u32 textures_ref = current_fp_metadata.referenced_textures_mask, i = 0; textures_ref; textures_ref >>= 1, ++i)
+	for (u32 textures_ref = m_ctx->program.fp_metadata.referenced_textures_mask, i = 0; textures_ref; textures_ref >>= 1, ++i)
 	{
 		if (!(textures_ref & 1))
 		{
 			continue;
 		}
 
-		if (!fs_sampler_state[i])
+		if (!m_fs_sampler_descriptors[i])
 		{
-			fs_sampler_state[i] = std::make_unique<vk::texture_cache::sampled_image_descriptor>();
+			m_fs_sampler_descriptors[i] = std::make_unique<vk::texture_cache::sampled_image_descriptor>();
 		}
 
-		auto sampler_state = static_cast<vk::texture_cache::sampled_image_descriptor*>(fs_sampler_state[i].get());
-		const auto& tex = rsx::method_registers.fragment_textures[i];
-		const auto previous_format_class = fs_sampler_state[i]->format_class;
+		auto sampler_state = static_cast<vk::texture_cache::sampled_image_descriptor*>(m_fs_sampler_descriptors[i].get());
+		const auto& tex = REGS(m_ctx)->fragment_textures[i];
+		const auto previous_format_class = m_fs_sampler_descriptors[i]->format_class;
 
 		auto& retry = fragment_retries[i];
 		const bool recovering = tex.enabled() && !sampler_state->validate() &&
 			retry.due(recompiler_texture::retry::clock::now());
 
 		if (!recovering && !m_samplers_dirty &&
-			!m_textures_dirty[i] &&
+			!(m_ctx->textures.fragment_textures_dirty & (1u << i)) &&
 			check_surface_cache_sampler_valid(sampler_state, tex))
 		{
 			continue;
 		}
 
-		const bool is_sampler_dirty = recovering || m_textures_dirty[i];
-		m_textures_dirty[i] = false;
+		const bool is_sampler_dirty = recovering || (m_ctx->textures.fragment_textures_dirty & (1u << i));
 
 		if (!tex.enabled())
 		{
@@ -326,7 +382,7 @@ void VKGSRender::load_texture_env()
 			continue;
 		}
 
-		*sampler_state = m_texture_cache.upload_texture(*m_current_command_buffer, tex, m_rtts);
+		*sampler_state = res()->texture_cache.upload_texture(*m_current_command_buffer, tex, res()->surface_cache);
 		if (!sampler_state->validate())
 		{
 			retry.failed(recompiler_texture::retry::clock::now());
@@ -336,8 +392,12 @@ void VKGSRender::load_texture_env()
 			continue;
 		}
 		retry.clear();
-		if (recovering && retry_messages++ < 24)
-			rsx_log.notice("RECOMPILER_TEXTURE_RETRY: recovered slot=%u offset=0x%x", i, tex.offset());
+		if (recovering)
+		{
+			invalidated_programs |= rsx::fragment_program_state_dirty;
+			if (retry_messages++ < 24)
+				rsx_log.notice("RECOMPILER_TEXTURE_RETRY: recovered slot=%u offset=0x%x", i, tex.offset());
+		}
 
 		if (sampler_state->is_cyclic_reference)
 		{
@@ -349,7 +409,7 @@ void VKGSRender::load_texture_env()
 			if (sampler_state->format_class != previous_format_class)
 			{
 				// Host details changed but RSX is not aware
-				m_graphics_state |= rsx::fragment_program_state_dirty;
+				invalidated_programs |= rsx::fragment_program_state_dirty;
 			}
 
 			if (sampler_state->format_ex)
@@ -364,7 +424,7 @@ void VKGSRender::load_texture_env()
 		if (sampler_state->format_ex.texel_remap_control &&
 			sampler_state->image_handle &&
 			sampler_state->upload_context == rsx::texture_upload_context::shader_read &&
-			(current_fp_metadata.bx2_texture_reads_mask & (1u << i)) == 0 &&
+			(m_ctx->program.fp_metadata.bx2_texture_reads_mask & (1u << i)) == 0 &&
 			!g_cfg.video.disable_hardware_texel_remapping) [[ unlikely ]]
 		{
 			// Check if we need to override the view format
@@ -485,14 +545,9 @@ void VKGSRender::load_texture_env()
 			{
 				actual_mipmaps = static_cast<f32>(mipmap_count);
 			}
-			else if (sampler_state->external_subresource_desc.op == rsx::deferred_request_command::mipmap_gather)
+			else if (sampler_state->external_subresource_desc.op != rsx::deferred_request_command::nop)
 			{
-				// Clamp min and max lod
-				actual_mipmaps = static_cast<f32>(sampler_state->external_subresource_desc.sections_to_copy.size());
-			}
-			else if (sampler_state->external_subresource_desc.op == rsx::deferred_request_command::cubemap_unwrap)
-			{
-				actual_mipmaps = static_cast<f32>(sampler_state->external_subresource_desc.mipmaps);
+				actual_mipmaps = sampler_state->external_subresource_desc.exact_mip_count();
 			}
 			else
 			{
@@ -539,39 +594,38 @@ void VKGSRender::load_texture_env()
 			border_color, compare_enabled, depth_compare_mode);
 	}
 
-	for (u32 textures_ref = current_vp_metadata.referenced_textures_mask, i = 0; textures_ref; textures_ref >>= 1, ++i)
+	for (u32 textures_ref = m_ctx->program.vp_metadata.referenced_textures_mask, i = 0; textures_ref; textures_ref >>= 1, ++i)
 	{
 		if (!(textures_ref & 1))
 		{
 			continue;
 		}
 
-		if (!vs_sampler_state[i])
+		if (!m_vs_sampler_descriptors[i])
 		{
-			vs_sampler_state[i] = std::make_unique<vk::texture_cache::sampled_image_descriptor>();
+			m_vs_sampler_descriptors[i] = std::make_unique<vk::texture_cache::sampled_image_descriptor>();
 		}
 
-		auto sampler_state = static_cast<vk::texture_cache::sampled_image_descriptor*>(vs_sampler_state[i].get());
-		const auto& tex = rsx::method_registers.vertex_textures[i];
+		auto sampler_state = static_cast<vk::texture_cache::sampled_image_descriptor*>(m_vs_sampler_descriptors[i].get());
+		const auto& tex = REGS(m_ctx)->vertex_textures[i];
 		const auto previous_format_class = sampler_state->format_class;
 
 		if (!m_samplers_dirty &&
-			!m_vertex_textures_dirty[i] &&
+			!(m_ctx->textures.vertex_textures_dirty & (1u << i)) &&
 			check_surface_cache_sampler_valid(sampler_state, tex))
 		{
 			continue;
 		}
 
-		const bool is_sampler_dirty = m_vertex_textures_dirty[i];
-		m_vertex_textures_dirty[i] = false;
+		const bool is_sampler_dirty = !!(m_ctx->textures.vertex_textures_dirty & (1u << i));
 
-		if (!rsx::method_registers.vertex_textures[i].enabled())
+		if (!REGS(m_ctx)->vertex_textures[i].enabled())
 		{
 			*sampler_state = {};
 			continue;
 		}
 
-		*sampler_state = m_texture_cache.upload_texture(*m_current_command_buffer, tex, m_rtts);
+		*sampler_state = res()->texture_cache.upload_texture(*m_current_command_buffer, tex, res()->surface_cache);
 		if (!sampler_state->validate())
 		{
 			continue;
@@ -587,7 +641,7 @@ void VKGSRender::load_texture_env()
 			if (sampler_state->format_class != previous_format_class)
 			{
 				// Host details changed but RSX is not aware
-				m_graphics_state |= rsx::vertex_program_state_dirty;
+				invalidated_programs |= rsx::vertex_program_state_dirty;
 			}
 
 			if (vs_sampler_handles[i])
@@ -626,11 +680,11 @@ void VKGSRender::load_texture_env()
 
 	m_samplers_dirty.store(false);
 
-	if (current_fragment_program.ctrl & RSX_SHADER_CONTROL_EMULATE_DEPTH_COMPARE)
+	if (m_ctx->program.fragment_program.ctrl & RSX_SHADER_CONTROL_EMULATE_DEPTH_COMPARE)
 	{
 		// Transition our FBO to a loop-friendly format.
 		// We can also convert it into an input attachment, but for now this is easier.
-		auto ds = ensure(m_rtts.m_bound_depth_stencil.second, "Invalid FS export configuration.");
+		auto ds = ensure(res()->surface_cache.m_bound_depth_stencil.second, "Invalid FS export configuration.");
 		ds->texture_barrier(*m_current_command_buffer);
 
 		check_for_cyclic_refs = true;
@@ -642,7 +696,7 @@ void VKGSRender::load_texture_env()
 		invalidate_render_pass();
 	}
 
-	if (backend_config.supports_asynchronous_compute)
+	if (m_config.supports_asynchronous_compute)
 	{
 		// We have to do this here, because we have to assume the CB will be dumped
 		auto async_task_scheduler = g_fxo->try_get<vk::AsyncTaskScheduler>();
@@ -658,6 +712,8 @@ void VKGSRender::load_texture_env()
 			}
 		}
 	}
+
+	return invalidated_programs;
 }
 
 bool VKGSRender::bind_texture_env()
@@ -672,15 +728,14 @@ bool VKGSRender::bind_texture_env()
 		const auto stencil_binding = m_fs_binding_table->ftex_stencil_location[i];
 
 		vk::image_view* view = nullptr;
-		auto sampler_state = static_cast<vk::texture_cache::sampled_image_descriptor*>(fs_sampler_state[i].get());
+		auto sampler_state = static_cast<vk::texture_cache::sampled_image_descriptor*>(m_fs_sampler_descriptors[i].get());
 
-		if (rsx::method_registers.fragment_textures[i].enabled() &&
-			sampler_state && sampler_state->validate())
+		if (REGS(m_ctx)->fragment_textures[i].enabled() && sampler_state && sampler_state->validate())
 		{
 			if (view = sampler_state->image_handle; !view)
 			{
 				//Requires update, copy subresource
-				if (!(view = m_texture_cache.create_temporary_subresource(*m_current_command_buffer, sampler_state->external_subresource_desc)))
+				if (!(view = res()->texture_cache.create_temporary_subresource(*m_current_command_buffer, sampler_state->external_subresource_desc)))
 				{
 					out_of_memory = true;
 				}
@@ -697,7 +752,7 @@ bool VKGSRender::bind_texture_env()
 				vk::glsl::binding_set_index_fragment,
 				m_fs_binding_table->ftex_location[i]);
 
-			if (stencil_binding != umax && (current_fragment_program.texture_state.redirected_textures & (1u << i)))
+			if (stencil_binding != umax && (m_ctx->program.fragment_program.texture_state.redirected_textures & (1u << i)))
 			{
 				// Stencil mirror required
 				auto root_image = static_cast<vk::viewable_image*>(view->image());
@@ -720,14 +775,14 @@ bool VKGSRender::bind_texture_env()
 			}
 			else if (stencil_binding != umax)
 			{
-				const auto view_type = vk::get_view_type(current_fragment_program.get_texture_dimension(i));
+				const auto view_type = vk::get_view_type(m_ctx->program.fragment_program.get_texture_dimension(i));
 				m_program->bind_uniform({ *vk::null_image_view(*m_current_command_buffer, view_type), vk::null_sampler() },
 					vk::glsl::binding_set_index_fragment, stencil_binding);
 			}
 		}
 		else
 		{
-			const VkImageViewType view_type = vk::get_view_type(current_fragment_program.get_texture_dimension(i));
+			const VkImageViewType view_type = vk::get_view_type(m_ctx->program.fragment_program.get_texture_dimension(i));
 			const VkDescriptorImageInfoEx desc = { *vk::null_image_view(*m_current_command_buffer, view_type), vk::null_sampler() };
 			m_program->bind_uniform(desc,
 				vk::glsl::binding_set_index_fragment,
@@ -745,9 +800,9 @@ bool VKGSRender::bind_texture_env()
 		if (m_vs_binding_table->vtex_location[i] == umax)
 			continue;
 
-		if (!rsx::method_registers.vertex_textures[i].enabled() || !vs_sampler_state[i] || !vs_sampler_handles[i])
+		if (!REGS(m_ctx)->vertex_textures[i].enabled() || !m_vs_sampler_descriptors[i] || !vs_sampler_handles[i])
 		{
-			const auto view_type = vk::get_view_type(current_vertex_program.get_texture_dimension(i));
+			const auto view_type = vk::get_view_type(m_ctx->program.vertex_program.get_texture_dimension(i));
 			m_program->bind_uniform({ *vk::null_image_view(*m_current_command_buffer, view_type), vk::null_sampler() },
 				vk::glsl::binding_set_index_vertex,
 				m_vs_binding_table->vtex_location[i]);
@@ -755,12 +810,12 @@ bool VKGSRender::bind_texture_env()
 			continue;
 		}
 
-		auto sampler_state = static_cast<vk::texture_cache::sampled_image_descriptor*>(vs_sampler_state[i].get());
+		auto sampler_state = static_cast<vk::texture_cache::sampled_image_descriptor*>(m_vs_sampler_descriptors[i].get());
 		auto image_ptr = sampler_state->image_handle;
 
 		if (!image_ptr && sampler_state->validate())
 		{
-			if (!(image_ptr = m_texture_cache.create_temporary_subresource(*m_current_command_buffer, sampler_state->external_subresource_desc)))
+			if (!(image_ptr = res()->texture_cache.create_temporary_subresource(*m_current_command_buffer, sampler_state->external_subresource_desc)))
 			{
 				out_of_memory = true;
 			}
@@ -769,7 +824,7 @@ bool VKGSRender::bind_texture_env()
 		if (!image_ptr)
 		{
 			rsx_log.error("Texture upload failed to vtexture index %d. Binding null sampler.", i);
-			const auto view_type = vk::get_view_type(current_vertex_program.get_texture_dimension(i));
+			const auto view_type = vk::get_view_type(m_ctx->program.vertex_program.get_texture_dimension(i));
 
 			m_program->bind_uniform({ *vk::null_image_view(*m_current_command_buffer, view_type), vk::null_sampler() },
 				vk::glsl::binding_set_index_vertex,
@@ -787,9 +842,30 @@ bool VKGSRender::bind_texture_env()
 
 	if (m_fs_binding_table->frag_depth_input_location != umax)
 	{
-		auto ds = ensure(m_rtts.m_bound_depth_stencil.second);
+		auto ds = ensure(res()->surface_cache.m_bound_depth_stencil.second);
 		auto view = ds->get_view(rsx::default_remap_vector, VK_IMAGE_ASPECT_DEPTH_BIT);
 		m_program->bind_uniform({ *view, vk::null_sampler() }, vk::glsl::binding_set_index_fragment, m_fs_binding_table->frag_depth_input_location);
+	}
+
+	if (m_ctx->program.fragment_program.ctrl & RSX_SHADER_CONTROL_PROGRAMMABLE_BLENDING)
+	{
+		ensure(m_ctx->program.fragment_program.mrt_buffers_count == m_draw_buffers.size());
+		const auto remap = rsx::default_remap_vector.with_encoding(vk::VK_REMAP_IDENTITY);
+
+		for (u32 i = 0; i < m_ctx->program.fragment_program.mrt_buffers_count; ++i)
+		{
+			auto viewable = static_cast<vk::viewable_image*>(m_fbo_images[i]);
+			if (viewable->current_layout != VK_IMAGE_LAYOUT_GENERAL &&
+				viewable->current_layout != VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT)
+			{
+				// Renderpass key is derived from the current layout, regenerate it after the transition
+				vk::as_rtt(viewable)->texture_barrier(*m_current_command_buffer);
+				invalidate_render_pass();
+			}
+
+			const auto view = viewable->get_view(remap);
+			m_program->bind_uniform(*view, vk::glsl::binding_set_index_fragment, m_fs_binding_table->frag_src_location[i]);
+		}
 	}
 
 	return out_of_memory;
@@ -797,7 +873,7 @@ bool VKGSRender::bind_texture_env()
 
 bool VKGSRender::bind_interpreter_texture_env()
 {
-	if (current_fp_metadata.referenced_textures_mask == 0)
+	if (m_ctx->program.fp_metadata.referenced_textures_mask == 0)
 	{
 		// Nothing to do
 		return false;
@@ -857,11 +933,12 @@ bool VKGSRender::bind_interpreter_texture_env()
 
 		using deferred_subresource_t = vk::texture_cache::deferred_subresource;
 		auto image = static_cast<vk::viewable_image*>(base->image());
+		auto rtt = vk::try_as_rtt(base->image());
 
 		if (is_msaa)
 		{
 			// MSAA resolve
-			auto rtt = vk::as_rtt(base->image());
+			ensure(rtt);
 			rtt->memory_barrier(*m_current_command_buffer, rsx::surface_access::transfer_read);
 			image = rtt->get_surface(rsx::surface_access::transfer_read);
 		}
@@ -869,49 +946,53 @@ bool VKGSRender::bind_interpreter_texture_env()
 		if (is_redirected)
 		{
 			// Force bitcast
-			deferred_subresource_t flatten_op{};
-			flatten_op.address = desc->ref_address;
-			flatten_op.external_handle = image;
-			flatten_op.op = desc->is_cyclic_reference
-				? rsx::deferred_request_command::copy_image_dynamic
-				: rsx::deferred_request_command::copy_image_static;
-			flatten_op.width = flatten_op.external_handle->width();
-			flatten_op.height = flatten_op.external_handle->height();
-			flatten_op.depth = 1;
-			flatten_op.gcm_format = desc->format_ex.format();
-			flatten_op.remap = decoded_remap;
-			flatten_op.cache_range = utils::address_range32::start_length(desc->ref_address, attr.pitch * attr.height);
-			return m_texture_cache.create_temporary_subresource(*m_current_command_buffer, flatten_op);
+			rsx::image_section_attributes_t flatten_attrs{};
+			flatten_attrs.address = desc->ref_address;
+			flatten_attrs.gcm_format = desc->format_ex.format();
+			flatten_attrs.width = image->width();
+			flatten_attrs.height = image->height();
+			flatten_attrs.depth = 1;
+
+			const coord3u flatten_rect = { 0, 0, 0, flatten_attrs.width, flatten_attrs.height, 1 };
+			auto flatten_op = deferred_subresource_t::create_copy(
+				image, flatten_attrs, flatten_rect, rsx::surface_transform::identity, decoded_remap, desc->is_cyclic_reference);
+
+			ensure(desc->ref_address);
+			flatten_op.cache_range = rtt
+				? rtt->get_memory_range()
+				: utils::address_range32::start_length(desc->ref_address, attr.pitch * attr.height);
+
+			return res()->texture_cache.create_temporary_subresource(*m_current_command_buffer, flatten_op);
 		}
 
 		image->change_layout(*m_current_command_buffer, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 		return image->get_view(decoded_remap, base->info.subresourceRange.aspectMask);
 	};
 
-	for (u32 textures_ref = current_fp_metadata.referenced_textures_mask, i = 0; textures_ref; textures_ref >>= 1, ++i)
+	for (u32 textures_ref = m_ctx->program.fp_metadata.referenced_textures_mask, i = 0; textures_ref; textures_ref >>= 1, ++i)
 	{
 		if (!(textures_ref & 1))
 			continue;
 
 		vk::image_view* view = nullptr;
-		auto sampler_state = static_cast<vk::texture_cache::sampled_image_descriptor*>(fs_sampler_state[i].get());
+		auto sampler_state = static_cast<vk::texture_cache::sampled_image_descriptor*>(m_fs_sampler_descriptors[i].get());
 
-		auto& tex = rsx::method_registers.fragment_textures[i];
-		if (tex.enabled() && sampler_state->validate())
+		auto& tex = REGS(m_ctx)->fragment_textures[i];
+		if (tex.enabled() && sampler_state && sampler_state->validate())
 		{
 			if (view = sampler_state->image_handle; !view)
 			{
 				//Requires update, copy subresource
-				if (!(view = m_texture_cache.create_temporary_subresource(*m_current_command_buffer, sampler_state->external_subresource_desc)))
+				if (!(view = res()->texture_cache.create_temporary_subresource(*m_current_command_buffer, sampler_state->external_subresource_desc)))
 				{
 					out_of_memory = true;
 				}
 			}
 		}
 
-		if (!view)
+		if (!view || !fs_sampler_handles[i])
 		{
-			// OOM or disabled texture
+			// Use the initialized null descriptor while the texture is unavailable.
 			continue;
 		}
 
@@ -921,8 +1002,8 @@ bool VKGSRender::bind_interpreter_texture_env()
 		if (view->image()->samples() > 1 || view->info.subresourceRange.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT)
 		{
 			const auto mask = (1u << i);
-			const bool is_redirected = !!(current_fragment_program.texture_state.redirected_textures & mask);
-			const bool is_msaa = !!(current_fragment_program.texture_state.multisampled_textures & mask);
+			const bool is_redirected = !!(m_ctx->program.fragment_program.texture_state.redirected_textures & mask);
+			const bool is_msaa = !!(m_ctx->program.fragment_program.texture_state.multisampled_textures & mask);
 			if (is_redirected || is_msaa)
 			{
 				view = decay_view_for_interpreter(
@@ -958,7 +1039,7 @@ bool VKGSRender::bind_interpreter_texture_env()
 
 void VKGSRender::emit_geometry(u32 sub_index)
 {
-	auto &draw_call = rsx::method_registers.current_draw_clause;
+	auto &draw_call = REGS(m_ctx)->current_draw_clause;
 	m_profiler.start();
 
 	const rsx::flags32_t vertex_state_mask = rsx::vertex_base_changed | rsx::vertex_arrays_changed;
@@ -966,7 +1047,7 @@ void VKGSRender::emit_geometry(u32 sub_index)
 
 	if (state_flags & rsx::vertex_arrays_changed)
 	{
-		m_draw_processor.analyse_inputs_interleaved(m_vertex_layout, current_vp_metadata);
+		RSX(m_ctx)->draw_processor()->analyse_inputs_interleaved(m_vertex_layout, m_ctx->program.vp_metadata);
 	}
 	else if (state_flags & rsx::vertex_base_changed)
 	{
@@ -974,8 +1055,8 @@ void VKGSRender::emit_geometry(u32 sub_index)
 		for (auto& info : m_vertex_layout.interleaved_blocks)
 		{
 			info->vertex_range.second = 0;
-			const auto vertex_base_offset = rsx::method_registers.vertex_data_base_offset();
-			info->real_offset_address = rsx::get_address(rsx::get_vertex_offset_from_base(vertex_base_offset, info->base_offset), info->memory_location);
+			const auto vertex_base_offset = REGS(m_ctx)->vertex_data_base_offset();
+			info->real_offset_address = rsx::get_address(m_ctx, rsx::get_vertex_offset_from_base(vertex_base_offset, info->base_offset), info->memory_location);
 		}
 	}
 	else
@@ -1009,7 +1090,7 @@ void VKGSRender::emit_geometry(u32 sub_index)
 		return;
 	}
 
-	m_frame_stats.vertex_upload_time += m_profiler.duration();
+	m_ctx->stats.vertex_upload_time += m_profiler.duration();
 
 	// Faults are allowed during vertex upload. Ensure consistent CB state after uploads.
 	// Queries are spawned and closed outside render pass scope for consistency reasons.
@@ -1020,13 +1101,13 @@ void VKGSRender::emit_geometry(u32 sub_index)
 		{
 			// Force flush
 			rsx_log.warning("[Performance Warning] Out of free occlusion slots. Forcing hard sync.");
-			ZCULL_control::sync(this);
+			RSX(m_ctx)->zcull().sync(RSX(m_ctx));
 
 			occlusion_id = m_occlusion_query_manager->allocate_query(*m_current_command_buffer);
 			if (occlusion_id == umax)
 			{
 				//rsx_log.error("Occlusion pool overflow");
-				if (m_current_task) m_current_task->result = 1;
+				if (auto task = RSX(m_ctx)->zcull().get_current_query_task()) task->result = 1;
 			}
 		}
 
@@ -1043,7 +1124,7 @@ void VKGSRender::emit_geometry(u32 sub_index)
 		// Begin query
 		m_occlusion_query_manager->begin_query(*m_current_command_buffer, occlusion_id);
 
-		auto& data = m_occlusion_map[m_active_query_info->driver_handle];
+		auto& data = m_occlusion_map[m_active_query_info->slot_index];
 		data.indices.push_back(occlusion_id);
 		data.set_sync_command_buffer(m_current_command_buffer);
 
@@ -1060,7 +1141,7 @@ void VKGSRender::emit_geometry(u32 sub_index)
 		update_descriptors = true;
 
 		// Allocate stream layout memory for this batch
-		const u64 alloc_size = rsx::method_registers.current_draw_clause.pass_count() * 168;
+		const u64 alloc_size = REGS(m_ctx)->current_draw_clause.pass_count() * 168;
 		m_vertex_layout_dynamic_offset = m_vertex_layout_ring_info.alloc<8>(alloc_size);
 	}
 
@@ -1074,41 +1155,60 @@ void VKGSRender::emit_geometry(u32 sub_index)
 	}
 
 	bool reload_state = (!m_current_draw.subdraw_id++);
-	vk::renderpass_op(*m_current_command_buffer, [&](const vk::command_buffer& cmd, VkRenderPass pass, VkFramebuffer fbo)
+	const bool keep_scope = vk::keep_renderpass(*m_current_command_buffer, get_render_pass(), m_draw_fbo->value);
+#ifdef RPCS3_PS5
+	if (recompiler::queue_timing::tracking && reload_state && keep_scope)
+		++recompiler::queue_timing::render.reused_draw_scopes;
+#endif
+	if (!keep_scope)
 	{
-		if (get_render_pass() == pass && m_draw_fbo->value == fbo)
-		{
-			// Nothing to do
-			return;
-		}
-
-		if (pass)
-		{
-			// Subpass mismatch, end it before proceeding
-			vk::end_renderpass(cmd);
-		}
-
-		// Starting a new renderpass should clobber dynamic state
 		m_current_command_buffer->flags |= vk::command_buffer::cb_reload_dynamic_state;
-
 		reload_state = true;
-	});
+	}
+
+	if (m_ctx->program.fragment_program.ctrl & RSX_SHADER_CONTROL_PROGRAMMABLE_BLENDING)
+	{
+		// Subpass inter-draw dependency for input attachment reads. Preserves open renderpasses.
+		for (u32 i = 0; i < m_ctx->program.fragment_program.mrt_buffers_count; ++i)
+		{
+			vk::insert_image_memory_barrier(
+				*m_current_command_buffer,
+				m_fbo_images[i]->value,
+				m_fbo_images[i]->current_layout,
+				m_fbo_images[i]->current_layout,
+				VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+				VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+				VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+				VK_ACCESS_INPUT_ATTACHMENT_READ_BIT,
+				{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+				true,
+				VK_DEPENDENCY_BY_REGION_BIT
+			);
+		}
+	}
 
 	// Bind both pipe and descriptors in one go
-	// FIXME: We only need to rebind the pipeline when reload state is set. Flags?
+	// A different graphics pipeline can invalidate dynamic state, including
+	// after overlay/resolve draws or the start of a new recording.
+	if (!m_current_command_buffer->has_graphics_pipeline(m_program->value()))
+		m_current_command_buffer->flags |= vk::command_buffer::cb_invalidate_conditional_state;
 	m_program->bind(*m_current_command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS);
 	if (vk::recompiler_dynamic::draw_commands.device == static_cast<VkDevice>(*m_device) &&
 		m_shader_interpreter.is_interpreter(m_program))
 	{
-		vk::recompiler_dynamic::apply(*m_current_command_buffer, m_pipeline_properties);
+		const auto shader_mask = m_fragment_prog ? m_fragment_prog->output_color_masks[0] : ~VkColorComponentFlags{0};
+		vk::recompiler_dynamic::apply(*m_current_command_buffer, m_pipeline_properties, shader_mask);
 	}
 
 	if (reload_state)
 	{
 		update_draw_state();
-		begin_render_pass();
+		// The input-attachment barrier above preserves the scope. Bindings and
+		// dynamic state commands leave it open, including on the first subdraw.
+		if (!keep_scope)
+			begin_render_pass();
 
-		if (cond_render_ctrl.hw_cond_active && m_device->get_conditional_render_support())
+		if (m_ctx->cond_render.hw_cond_active && m_device->get_conditional_render_support())
 		{
 			// It is inconvenient that conditional rendering breaks other things like compute dispatch
 			// TODO: If this is heavy, add refactor the resources into global and add checks around compute dispatch
@@ -1122,31 +1222,34 @@ void VKGSRender::emit_geometry(u32 sub_index)
 	}
 
 	// Bind the new set of descriptors for use with this draw call
-	m_frame_stats.setup_time += m_profiler.duration();
+	m_ctx->stats.setup_time += setup_timing::record<&setup_timing::interval::bind_tail>(m_profiler.duration());
+
+	// The vertex shader uses the instance base as the draw parameters index
+	const u32 first_instance = m_device->get_shader_draw_parameters_support() ? m_draw_parameters_index : 0;
 
 	if (!upload_info.index_info)
 	{
 		if (draw_call.is_trivial_instanced_draw)
 		{
-			vkCmdDraw(*m_current_command_buffer, upload_info.vertex_draw_count, draw_call.pass_count(), 0, 0);
+			vkCmdDraw(*m_current_command_buffer, upload_info.vertex_draw_count, draw_call.pass_count(), 0, first_instance);
 		}
 		else if (draw_call.is_single_draw())
 		{
-			vkCmdDraw(*m_current_command_buffer, upload_info.vertex_draw_count, 1, 0, 0);
+			vkCmdDraw(*m_current_command_buffer, upload_info.vertex_draw_count, 1, 0, first_instance);
 		}
 		else if (m_device->get_multidraw_support())
 		{
-			const auto subranges = draw_call.get_subranges();
-			auto ptr = utils::bless<const VkMultiDrawInfoEXT>(& subranges.front().first);
-			_vkCmdDrawMultiEXT(*m_current_command_buffer, ::size32(subranges), ptr, 1, 0, sizeof(rsx::draw_range_t));
+			const auto& subranges = draw_call.get_subranges();
+			auto ptr = utils::bless<const VkMultiDrawInfoEXT>(&subranges.front().first);
+			_vkCmdDrawMultiEXT(*m_current_command_buffer, ::size32(subranges), ptr, 1, first_instance, sizeof(rsx::draw_range_t));
 		}
 		else
 		{
 			u32 vertex_offset = 0;
-			const auto subranges = draw_call.get_subranges();
-			for (const auto &range : subranges)
+			const auto& subranges = draw_call.get_subranges();
+			for (const auto& range : subranges)
 			{
-				vkCmdDraw(*m_current_command_buffer, range.count, 1, vertex_offset, 0);
+				vkCmdDraw(*m_current_command_buffer, range.count, 1, vertex_offset, first_instance);
 				vertex_offset += range.count;
 			}
 		}
@@ -1160,15 +1263,15 @@ void VKGSRender::emit_geometry(u32 sub_index)
 
 		if (draw_call.is_trivial_instanced_draw)
 		{
-			vkCmdDrawIndexed(*m_current_command_buffer, upload_info.vertex_draw_count, draw_call.pass_count(), 0, 0, 0);
+			vkCmdDrawIndexed(*m_current_command_buffer, upload_info.vertex_draw_count, draw_call.pass_count(), 0, 0, first_instance);
 		}
-		else if (rsx::method_registers.current_draw_clause.is_single_draw())
+		else if (REGS(m_ctx)->current_draw_clause.is_single_draw())
 		{
-			vkCmdDrawIndexed(*m_current_command_buffer, upload_info.vertex_draw_count, 1, 0, 0, 0);
+			vkCmdDrawIndexed(*m_current_command_buffer, upload_info.vertex_draw_count, 1, 0, 0, first_instance);
 		}
 		else if (m_device->get_multidraw_support())
 		{
-			const auto subranges = draw_call.get_subranges();
+			const auto& subranges = draw_call.get_subranges();
 			const auto subranges_count = ::size32(subranges);
 			const auto allocation_size = subranges_count * sizeof(VkMultiDrawIndexedInfoEXT);
 
@@ -1188,41 +1291,29 @@ void VKGSRender::emit_geometry(u32 sub_index)
 				_ptr++;
 				vertex_offset += count;
 			}
-			_vkCmdDrawMultiIndexedEXT(*m_current_command_buffer, subranges_count, base_ptr, 1, 0, sizeof(VkMultiDrawIndexedInfoEXT), nullptr);
+			_vkCmdDrawMultiIndexedEXT(*m_current_command_buffer, subranges_count, base_ptr, 1, first_instance, sizeof(VkMultiDrawIndexedInfoEXT), nullptr);
 		}
 		else
 		{
 			u32 vertex_offset = 0;
-			const auto subranges = draw_call.get_subranges();
-			for (const auto &range : subranges)
+			const auto& subranges = draw_call.get_subranges();
+			for (const auto& range : subranges)
 			{
 				const auto count = get_index_count(draw_call.primitive, range.count);
-				vkCmdDrawIndexed(*m_current_command_buffer, count, 1, vertex_offset, 0, 0);
+				vkCmdDrawIndexed(*m_current_command_buffer, count, 1, vertex_offset, 0, first_instance);
 				vertex_offset += count;
 			}
 		}
 	}
 
-	m_frame_stats.draw_exec_time += m_profiler.duration();
+	m_ctx->stats.draw_exec_time += m_profiler.duration();
 }
 
-void VKGSRender::begin()
+void VKGSRender::begin_draw()
 {
-	// Save shader state now before prefetch and loading happens
-	m_interpreter_state = (m_graphics_state.load() & rsx::pipeline_state::invalidate_pipeline_bits);
+	set_scissor();
 
-	rsx::thread::begin();
-
-	if (skip_current_frame ||
-		swapchain_unavailable ||
-		cond_render_ctrl.disable_rendering())
-	{
-		return;
-	}
-
-	init_buffers(rsx::framebuffer_creation_context::context_draw);
-
-	if (m_graphics_state & rsx::pipeline_state::invalidate_pipeline_bits)
+	if (m_ctx->draw_state.dirty.test(rsx::draw_state_t::group::programs))
 	{
 		// Shaders need to be reloaded.
 		m_prev_program = m_program;
@@ -1230,18 +1321,10 @@ void VKGSRender::begin()
 	}
 }
 
-void VKGSRender::end()
+bool VKGSRender::resolve_sampler_state(rsx::flags32_t& invalidated_programs)
 {
-	if (skip_current_frame || !m_graphics_state.test(rsx::rtt_config_valid) || swapchain_unavailable || cond_render_ctrl.disable_rendering())
-	{
-		execute_nop_draw();
-		rsx::thread::end();
-		return;
-	}
-
-	m_profiler.start();
-
 	// Check for frame resource status here because it is possible for an async flip to happen between begin/end
+	// This runs before any texture upload of the current draw is recorded
 	if (m_current_frame->flags & frame_context_state::dirty) [[unlikely]]
 	{
 		check_present_status();
@@ -1258,33 +1341,53 @@ void VKGSRender::end()
 		m_current_frame->flags &= ~frame_context_state::dirty;
 	}
 
-	analyse_current_rsx_pipeline();
+	invalidated_programs = load_texture_env();
+	return true;
+}
 
-	m_frame_stats.setup_time += m_profiler.duration();
+bool VKGSRender::end_draw()
+{
+	// Groups changed since the last executed draw. Loading an interpreter program adds both programs.
+	m_interpreter_state = m_ctx->draw_state.dirty;
 
-	load_texture_env();
-	m_frame_stats.textures_upload_time += m_profiler.duration();
-
+#ifdef RPCS3_PS5
+	auto& timings = vk::shader_timing::frames;
+	const bool sample = m_profiler.enabled && timings.active;
+	const u64 sequence = sample ? timings.sequence : 0;
+	const u64 start = sample ? m_profiler.last : 0;
+	const u64 lookup = sample ? get_system_time() : 0;
+	vk::shader_timing::pipeline_detail pipeline{};
+	if (!load_program(sample ? &pipeline : nullptr))
+#else
 	if (!load_program())
+#endif
 	{
 		// Program is not ready, skip drawing this
 		std::this_thread::yield();
-		execute_nop_draw();
-		// m_rtts.on_write(); - breaks games for obvious reasons
-		rsx::thread::end();
-		return;
+		// res()->surface_cache.on_write(); - breaks games for obvious reasons
+		return false;
 	}
 
 	// Load program execution environment
+#ifdef RPCS3_PS5
+	const u64 data = sample ? get_system_time() : 0;
+	if (sample)
+		timings.binding_start = 0;
+#endif
 	load_program_env();
-	m_frame_stats.setup_time += m_profiler.duration();
+	const auto program_time = m_profiler.duration();
+	m_ctx->stats.setup_time += setup_timing::record<&setup_timing::interval::program_env>(program_time);
+#ifdef RPCS3_PS5
+	if (sample && m_profiler.enabled)
+		timings.finish(sequence, start, lookup, data, m_profiler.last, program_time, pipeline);
+#endif
 
 	// Apply write memory barriers
-	if (auto ds = std::get<1>(m_rtts.m_bound_depth_stencil))
+	if (auto ds = std::get<1>(res()->surface_cache.m_bound_depth_stencil))
 	{
 		ds->write_barrier(*m_current_command_buffer);
 
-		if (m_graphics_state.test(rsx::zeta_address_cyclic_barrier) &&
+		if (m_ctx->draw_state.dirty.test(rsx::draw_state_t::group::depth_cyclic_barrier) &&
 			ds->current_layout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
 		{
 			// We actually need to end the subpass as a minimum. Without this, early-Z optimiazations in following draws will clobber reads from previous draws and cause flickering.
@@ -1297,7 +1400,7 @@ void VKGSRender::end()
 		}
 	}
 
-	for (auto &rtt : m_rtts.m_bound_render_targets)
+	for (auto &rtt : res()->surface_cache.m_bound_render_targets)
 	{
 		if (auto surface = std::get<1>(rtt))
 		{
@@ -1305,9 +1408,7 @@ void VKGSRender::end()
 		}
 	}
 
-	m_graphics_state.clear(rsx::zeta_address_cyclic_barrier);
-
-	m_frame_stats.setup_time += m_profiler.duration();
+	m_ctx->stats.setup_time += setup_timing::record<&setup_timing::interval::surfaces>(m_profiler.duration());
 
 	// Now bind the shader resources. It is important that this takes place after the barriers so that we don't end up with stale descriptors
 	for (int retry = 0; retry < 3; ++retry)
@@ -1317,12 +1418,8 @@ void VKGSRender::end()
 			// Reload texture env if referenced objects were invalidated during OOM handling.
 			load_texture_env();
 
-			// Do not trust fragment/vertex texture state after a texture state reset.
 			// NOTE: We don't want to change the program - it's too late for that now. We just need to harmonize the state.
-			m_graphics_state |= rsx::vertex_program_state_dirty | rsx::fragment_program_state_dirty;
-			get_current_fragment_program(fs_sampler_state);
-			get_current_vertex_program(vs_sampler_state);
-			m_graphics_state.clear(rsx::pipeline_state::invalidate_pipeline_bits);
+			RSX(m_ctx)->core().refresh_program_state();
 		}
 
 		const bool out_of_memory = m_shader_interpreter.is_interpreter(m_program)
@@ -1342,18 +1439,21 @@ void VKGSRender::end()
 		}
 	}
 
-	m_texture_cache.release_uncached_temporary_subresources();
-	m_frame_stats.textures_upload_time += m_profiler.duration();
+	res()->texture_cache.release_uncached_temporary_subresources();
+	m_ctx->stats.textures_upload_time += m_profiler.duration();
 
 	u32 sub_index = 0;               // RSX subdraw ID
 	m_current_draw.subdraw_id = 0;   // Host subdraw ID. Invalid RSX subdraws do not increment this value
 
-	if (m_graphics_state & rsx::pipeline_state::invalidate_vk_dynamic_state)
+	// Scissor changes request the reload themselves when they are applied (set_scissor)
+	if (m_ctx->draw_state.dirty.test(rsx::draw_state_t::group::raster) ||
+		m_ctx->draw_state.dirty.test(rsx::draw_state_t::group::depth_stencil) ||
+		m_ctx->draw_state.dirty.test(rsx::draw_state_t::group::viewport))
 	{
 		m_current_command_buffer->flags |= vk::command_buffer::cb_reload_dynamic_state;
 	}
 
-	auto& draw_call = rsx::method_registers.current_draw_clause;
+	auto& draw_call = REGS(m_ctx)->current_draw_clause;
 	draw_call.begin();
 	do
 	{
@@ -1373,7 +1473,7 @@ void VKGSRender::end()
 		m_current_command_buffer->flags &= ~(vk::command_buffer::cb_has_conditional_render);
 	}
 
-	m_rtts.on_write(m_framebuffer_layout.color_write_enabled, m_framebuffer_layout.zeta_write_enabled);
+	res()->surface_cache.on_write(m_ctx->fb.layout.color_write_enabled, m_ctx->fb.layout.zeta_write_enabled);
 
-	rsx::thread::end();
+	return true;
 }
